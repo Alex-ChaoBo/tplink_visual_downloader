@@ -5,10 +5,38 @@ import unittest
 from types import SimpleNamespace
 
 from download import Clip, Ledger, export_matches, exports_for_day, batches
-from main import collect, dates
+from main import collect, dates, select_screen
 
 
 class DownloadTests(unittest.TestCase):
+    def test_complete_hour_uses_one_click_and_partial_hour_uses_single_clicks(self):
+        class Replay:
+            def __init__(self):
+                self.clicks = []
+
+            def select_group(self, rect, cards, expected, hour):
+                self.clicks.append((hour, len(cards), expected))
+                return True
+
+            def select(self, rect, card, expected):
+                self.clicks.append((card.stamp, expected))
+
+        pairs = [(index, SimpleNamespace(stamp=stamp)) for index, stamp in enumerate(
+            ("00:59:59", "01:00:01", "01:20:01", "02:00:01", "02:20:01")
+        )]
+        replay, selected = Replay(), []
+        select_screen(replay, None, pairs, {1, 2, 3, 4}, selected, 3, 25, False)
+        self.assertEqual(replay.clicks, [(1, 2, 2), ("02:00:01", 3)])
+        self.assertEqual(selected, [1, 2, 3])
+
+    def test_select_all_requires_full_list_and_fits_batch(self):
+        from unittest.mock import Mock
+        replay = Mock()
+        pairs = [(i, SimpleNamespace(stamp=f"00:00:{i:02}")) for i in range(3)]
+        selected = []
+        select_screen(replay, None, pairs, {0, 1, 2}, selected, 3, -1, True)
+        replay.select_group.assert_called_once_with(None, [card for _, card in pairs], 3, hour=None)
+        self.assertEqual(selected, [0, 1, 2])
     def test_date_range_is_inclusive(self):
         args = SimpleNamespace(date=None, start_date=date(2026, 12, 8), end_date=date(2026, 12, 9))
         self.assertEqual(dates(args), [date(2026, 12, 8), date(2026, 12, 9)])

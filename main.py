@@ -6,9 +6,38 @@ import shutil
 import time
 from contextlib import contextmanager
 from datetime import date, timedelta
+from itertools import groupby
 from pathlib import Path
 
 from download import Clip, Ledger, export_matches, exports_for_day
+
+
+def select_screen(client, rect, pairs, pending, selected, limit, scroll, first_screen):
+    if scroll == -1 and first_screen and not selected and 1 < len(pairs) <= limit and all(
+        clip in pending for clip, _ in pairs
+    ):
+        if client.select_group(rect, [card for _, card in pairs], len(pairs), hour=None):
+            selected.extend(clip for clip, _ in pairs)
+            return
+    groups = [list(group) for _, group in groupby(pairs, key=lambda pair: pair[1].stamp[:2])]
+    for index, group in enumerate(groups):
+        remaining = limit - len(selected)
+        if not remaining:
+            return
+        eligible = [(clip, card) for clip, card in group if clip in pending]
+        complete_hour = (index > 0 or (first_screen and scroll in (0, -1))) and (
+            index < len(groups) - 1 or scroll == -1
+        )
+        if complete_hour and 1 < len(eligible) == len(group) <= remaining:
+            expected = len(selected) + len(eligible)
+            hour = int(group[0][1].stamp[:2])
+            if client.select_group(rect, [card for _, card in eligible], expected, hour):
+                selected.extend(clip for clip, _ in eligible)
+                continue
+        for clip, card in eligible[:remaining]:
+            logging.info("Selecting clip %s (%d/%d)", card.stamp, len(selected) + 1, limit)
+            client.select(rect, card, len(selected) + 1)
+            selected.append(clip)
 
 
 @contextmanager
@@ -57,6 +86,7 @@ def collect(client, ledger, root, day, camera, limit, retry_limit, dry_run, only
         if any(clip not in selected and card.checked for clip, card in zip(identities, cards)):
             raise RuntimeError("Client has unexpected checked clips.")
         logging.info("Checking this screen for already downloaded clips and new selections")
+        pending = set()
         for clip, card in zip(identities, cards):
             if clip in found:
                 continue
@@ -73,13 +103,16 @@ def collect(client, ledger, root, day, camera, limit, retry_limit, dry_run, only
                 continue
             if attempts >= retry_limit and not only_failed:
                 continue
-            if not dry_run:
-                if any(export_matches(path, clip) for path in candidates):
-                    raise RuntimeError("An existing export failed verification. Download stopped to preserve it.")
-                logging.info("Selecting clip %s (%d/%d)", card.stamp, len(selected) + 1, limit)
-                client.select(rect, card, len(selected) + 1)
-            selected.append(clip)
-            if not dry_run and len(selected) == limit:
+            if dry_run:
+                selected.append(clip)
+                continue
+            if any(export_matches(path, clip) for path in candidates):
+                raise RuntimeError("An existing export failed verification. Download stopped to preserve it.")
+            pending.add(clip)
+        if pending:
+            select_screen(client, rect, list(zip(identities, cards)), pending, selected,
+                          limit, scroll, not previous)
+            if len(selected) == limit:
                 return selected, len(found)
         if scroll == -1 or (scroll == 100 and visible == previous):
             return selected, len(found)

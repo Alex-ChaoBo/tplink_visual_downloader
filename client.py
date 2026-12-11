@@ -13,6 +13,7 @@ import win32gui
 from PIL import ImageGrab
 from pywinauto import Desktop, mouse
 from pywinauto.controls.uiawrapper import UIAWrapper
+from pywinauto.timings import Timings
 from pywinauto.uia_defines import IUIA, NoPatternInterfaceError
 from pywinauto.uia_element_info import UIAElementInfo
 
@@ -278,13 +279,52 @@ class Client:
     def select(self, rect, card, expected):
         self.toggle_card(rect, card, expected, checked=True)
 
+    def select_group(self, rect, cards, expected, hour):
+        if hour is None:
+            target = self.control("btnSelectAllRecord", optional=True)
+        else:
+            group = self.control("timeIndicatorWidget", optional=True)
+            names = {f"{hour}:00", f"{hour:02d}:00"}
+            matches = [] if group is None else [
+                control for control in group.descendants(control_type="CheckBox")
+                if control.is_visible() and control.window_text().strip() in names
+            ]
+            target = matches[0] if len(matches) == 1 else None
+        if target is None or not target.is_enabled():
+            return False
+        if any(self.checkbox_is_blue(rect.left + card.x, rect.top + card.y) for card in cards):
+            raise RuntimeError("Group selection changed before click. Download was stopped.")
+        logging.info("Selecting %d clips with %s", len(cards), "Select All" if hour is None else f"{hour}:00")
+        point = target.rectangle().mid_point()
+        self.click_selection(point.x, point.y)
+        self.wait_selected(expected)
+        if not all(self.checkbox_is_blue(rect.left + card.x, rect.top + card.y) for card in cards):
+            raise RuntimeError("Not all intended group checkboxes were checked. Download was stopped.")
+        return True
+
+    def click_selection(self, x, y):
+        delay = Timings.after_clickinput_wait
+        try:
+            Timings.after_clickinput_wait = 0.02
+            mouse.click(coords=(x, y))
+        finally:
+            Timings.after_clickinput_wait = delay
+
+    def wait_selected(self, expected):
+        deadline = time.monotonic() + 0.6
+        actual = self.selected()
+        while actual != expected and time.monotonic() < deadline:
+            time.sleep(0.03)
+            actual = self.selected()
+        if actual != expected:
+            raise RuntimeError(f"Selected count was {actual}, expected {expected}. Download was stopped.")
+
     def toggle_card(self, rect, card, expected, checked):
         x, y = rect.left + card.x, rect.top + card.y
         if self.checkbox_is_blue(x, y) == checked:
             raise RuntimeError("Checkbox changed before click. Download was stopped.")
-        mouse.click(coords=(x, y))
-        if self.selected() != expected:
-            raise RuntimeError("The client did not confirm the expected selected count. Download was stopped.")
+        self.click_selection(x, y)
+        self.wait_selected(expected)
         if self.checkbox_is_blue(x, y) != checked:
             raise RuntimeError("The checkbox appearance was not confirmed. Download was stopped.")
 
