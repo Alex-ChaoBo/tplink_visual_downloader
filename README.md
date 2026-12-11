@@ -1,0 +1,72 @@
+# TP-LINK 物联云录像接入调查
+
+## 本机下载程序
+
+在已登录的本机 Windows 桌面运行。先打开录像回放的「云录像」页，再点「编辑」进入可见复选框的状态。保持窗口可见、桌面解锁，运行期间不要同时操作客户端。日期采用客户端本地日期。
+
+```powershell
+cd tplink_visual_downloader
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+Copy-Item config.example.yaml config.yaml
+# 将 config.yaml 的 download_root 改成客户端实际导出目录
+.\.venv\Scripts\python.exe main.py observe
+.\.venv\Scripts\python.exe main.py run --date 2026-12-09 --camera "12.7CD-13" --dry-run
+.\.venv\Scripts\python.exe main.py status
+```
+
+`observe` 保存去除手机号、输入框文本的控件树至 `debug/controls.tsv`，并将卡片标注截图写到 `debug/screenshots/`。双击 `observe.cmd` 可以在已登录的交互桌面运行只观察测试，输出见 `debug/observe.log`。默认 dry-run 会改变日期和摄像头以及滚动列表，不勾选和下载。 `--execute` 才提交下载。单段验证可加 `--limit 1`，后面依次改为 5、50、51，避免在校准完成前下载整天录像。
+
+```powershell
+.\.venv\Scripts\python.exe main.py run --date 2026-12-09 --camera "12.7CD-13" --limit 1 --execute
+.\.venv\Scripts\python.exe main.py run --start-date 2026-12-08 --end-date 2026-12-09 --camera all --execute
+.\.venv\Scripts\python.exe main.py retry --date 2026-12-09 --camera "12.7CD-13" --execute
+.\.venv\Scripts\python.exe -B -m unittest discover
+```
+
+下载程序使用独立的 `state/downloads.sqlite3` 和 `state/run.log`。摄像头在当前 UIA 中按唯一显示名识别，改名后应视为新的 ID。客户端可能把历史录像写入实际下载当天的子目录，所以程序从整个导出根目录按文件名中的录像日期、摄像头和起止时间匹配。通过 ffprobe 后才记录成功。客户端成功、失败的计数增量需要和文件核验一致。可以用 Ctrl+C 中断脚本，再用相同日期和设备参数重跑。脚本会先对账数据库里已提交的批次，再尝试清理遗留勾选和扫描剩余录像。遇到无法确认的选择或疑似损坏的旧文件会停下来。已下载文件路径相对 `download_root` 保存，项目数据库和录像目录可以搬迁。
+
+当前实际环境为 Windows 客户端 4.11.11.1619、Python 3.9.21、ffprobe 6.1.1。初次只观察时的窗口截图为 1788×1056，DPI 96（100%），云录像树区域为 1699×478。程序按当前窗口矩形定位。不同客户端缩放或主题先重跑 `observe`。OpenCV 只在录像列表裁剪区域工作，缩略图截图保存在本地。
+
+第二阶段的补充捕获使用已安装的 TShark 进行一次 3 秒、仅 TCP 443 的尝试。NPF 驱动未运行，可见的回环接口无法打开，捕获 0 个包。GUI 是第二阶段的实现路径。
+
+## 第一阶段调查结论
+
+目标是从国内 TP-LINK 物联的已授权账号，按摄像头和日期下载现存的云录像。已跑通 Windows 客户端的一段真实下载。纯 API 下载尚未打通，完整自动下载程序仍待实现。
+
+| 路径 | 证据及结论 |
+| --- | --- |
+| 国内物联云存储 | 厂商文档给出客户端每批最多 50 段。文档称共享副账号只能回放，而当前账号的实测可下载。账号的具体角色未从客户端后台确认。公开资料未确定设备枚举、录像分页、下载地址、服务端并发或续传接口。 [云存储说明](https://security.tp-link.com.cn/service/detail_article_4888.html) |
+| Windows 设备 SDK 2.0.5.0 | 本机 SDK Demo 先用设备地址调用 `SDKInitDevice`，再用设备密码调用 `SDKReqLogin`。录像查询和下载函数基于该设备会话，未找到物联账号登录或该账号的云录像枚举入口。 [设备 SDK](https://open.tp-link.com.cn/sdk/m?platform=%E8%AE%BE%E5%A4%87%E8%83%BD%E5%8A%9B%E5%BC%80%E6%94%BE) |
+| 商用云 / VMS | 商用云有企业开放鉴权和回放 URL，VMS 有按天搜索和导出 MP4。公开资料未证明这些接口能读现存的普通物联云存储。 [商用云](https://open.tp-link.com.cn/tums/?item=-6) · [VMS 搜索](https://open.tp-link.com.cn/private/V2.0.19/4.4.5) · [VMS 转 MP4](https://open.tp-link.com.cn/private/V2.0.19/4.7.2) |
+| dimme/tapo-cli | 源码使用海外 Tapo 区域网关、Tapo Care 域名、移动端请求签名及会话令牌。使用 requests、Click 和 PyCryptodome。按其源码，部分请求关闭 TLS 校验，签名材料硬编码，且代码未标注许可证。仅做源码检查。 [源码](https://github.com/dimme/tapo-cli/blob/main/tapo-cli.py) · [依赖](https://github.com/dimme/tapo-cli/blob/main/requirements.txt) |
+| kandotrun/tapo-care-backup | API 源码有 Tapo Care 设备/片段请求、分页和下载逻辑，依赖 requests 和 PyCryptodome，能处理服务返回解密密钥的 TS 文件。未找到国内物联适配。仅做源码检查。 [API 源码](https://github.com/kandotrun/tapo-care-backup/blob/main/src/tapo_care_backup/api.py) · [依赖](https://github.com/kandotrun/tapo-care-backup/blob/main/pyproject.toml) |
+| pytapo | 文档中的录像下载用摄像头 IP 访问 SD 卡录像。 [下载说明](https://pypi.org/project/pytapo/#downloading-recordings) |
+
+## 实验记录
+
+| 实验 | 实际结果 |
+| --- | --- |
+| A 获取设备 | Windows 无障碍树读到 8 台摄像头。API 未验证。 |
+| B 指定日期录像 | 读取当前日期字段、云录像树、小时勾选项和选中计数。视频卡片在无障碍树中没有可用名称，单片复选框通过截图定位。没有遍历整天。API 未验证。 |
+| C 获取下载地址 | 现有客户端日志未提供匹配本次试下载的授权请求或下载 URL。TShark 在当前执行环境仅列出回环和 ETW。没有取得可复用的物联云录像 HTTPS 请求响应。API 未验证。 |
+| D 真实下载 | 通过控制已登录客户端，将 2026-12-09 00:00:51 的一段录像加入下载。下载中心的成功列表出现该录像。找到导出的 MP4，6,019,770 字节，ffprobe 读到 H.264、50.55075 秒、719 帧，无解码报错。此实验走客户端界面。 |
+| E 分页与并发 | 未执行多段下载，服务端分页、并发与续传未验证。 |
+
+GUI 实测还确认下载中心可以读出正在下载、下载失败和下载成功三类计数，结果按时间追加。文件落在 `D:\TP-Link\cloud\YYYYMMDD`，试下载文件名含摄像头名及片段开始、结束时间。客户端的下载历史数据库以 SQLite 只读打开时报 `file is not a database`，目前可从成功列表和导出文件双重核对。
+
+## 已交付的录像检查命令
+
+使用 Python 3.9+ 和 PATH 上的 ffprobe。该命令逐帧读取视频并检查时长和错误输出，原文件保持原样。
+
+```powershell
+python -B verify.py "D:\TP-Link\cloud\20261209\12.7CD-13_20261209000051-20261209000142_0.mp4"
+python -B -m unittest discover
+```
+
+## 第一阶段记录的接入条件
+
+纯 API 路线需要厂商确认现有物联云录像的授权 API，或从当前客户端正常操作中取得可复用的授权请求。当前证据只支持客户端路径。若采用客户端自动化，日期、设备、小时选择、下载按钮及计数可用稳定 UIA 控件定位，卡片筛选需要视觉识别。每次下载前需要核对选中条数，成功还需要匹配导出文件并完成视频核验。SQLite 应由下载程序单独维护，以摄像头和片段起止时间为键，结合现有文件恢复到片段级。无人值守需要可交互的 Windows 桌面。
+
+部署在 Ubuntu 所在机房的 Windows 虚拟机能让录像走服务器侧网络。建议客户端下载到虚拟机本地目录，核验后交给同机房的 Ubuntu 存储。Ubuntu 直接下载取决于可用 API。继续用个人电脑下载或直接向异地映射盘写入，录像仍会经过个人网络。
+

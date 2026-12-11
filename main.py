@@ -1,0 +1,242 @@
+import argparse
+import json
+import logging
+import os
+import shutil
+import time
+from contextlib import contextmanager
+from datetime import date, timedelta
+from pathlib import Path
+
+from download import Clip, Ledger, export_matches, exports_for_day
+
+
+@contextmanager
+def desktop_lock(database):
+    import msvcrt
+    database.parent.mkdir(parents=True, exist_ok=True)
+    with database.with_suffix(".lock").open("a+b") as lock:
+        lock.seek(0)
+        try:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as error:
+            raise RuntimeError("Another downloader is using this database.") from error
+        yield
+
+
+def dates(args):
+    first = args.date or args.start_date or date.today() - timedelta(days=1)
+    last = args.date or args.end_date or first
+    if last < first or (args.date and (args.start_date or args.end_date)):
+        raise ValueError("Use --date or a valid --start-date/--end-date range.")
+    return [first + timedelta(days=offset) for offset in range((last - first).days + 1)]
+
+
+def collect(client, ledger, root, day, camera, limit, retry_limit, dry_run, only_failed):
+    if client.open_day(day, camera) is False:
+        return [], 0
+    found = set()
+    selected = []
+    previous = set()
+    no_progress = 0
+    # Every new batch starts at the top, and existing files are reconciled before selecting.
+    candidates = exports_for_day(root, day)
+    while True:
+        rect, cards, scroll = client.observe(strict=True)
+        identities = [Clip.from_screen(day, camera, card.stamp, card.duration) for card in cards]
+        visible = set(identities)
+        if len(visible) != len(identities):
+            raise RuntimeError("Duplicate clip identities on screen. Download was stopped.")
+        if previous and not previous.intersection(visible):
+            client.observe(strict=False)
+            raise RuntimeError("Scroll lost screen overlap. An unseen row may have been skipped.")
+        if any(clip not in selected and card.checked for clip, card in zip(identities, cards)):
+            raise RuntimeError("Client has unexpected checked clips.")
+        for clip, card in zip(identities, cards):
+            if clip in found:
+                continue
+            found.add(clip)
+            if not dry_run:
+                with ledger.connection:
+                    ledger.register(clip)
+            attempts = ledger.attempts(clip)
+            if only_failed and not attempts:
+                continue
+            if (not dry_run and ledger.reconcile(root, clip, candidates)) or (
+                dry_run and ledger.done(clip)
+            ):
+                continue
+            if attempts >= retry_limit and not only_failed:
+                continue
+            if not dry_run:
+                if any(export_matches(path, clip) for path in candidates):
+                    raise RuntimeError("An existing export failed verification. Download stopped to preserve it.")
+                client.select(rect, card, len(selected) + 1)
+            selected.append(clip)
+            if not dry_run and len(selected) == limit:
+                return selected, len(found)
+        if scroll == -1 or (scroll == 100 and visible == previous):
+            return selected, len(found)
+        if scroll is None:
+            raise RuntimeError("Cannot independently verify the bottom of the cloud list.")
+        if previous == visible:
+            no_progress += 1
+            if no_progress >= 4:
+                raise RuntimeError("Scrolling did not reveal another row.")
+        else:
+            no_progress = 0
+        client.advance(rect)
+        previous = visible
+
+
+def wait_for_batch(client, ledger, root, clips, before, timeout):
+    end = time.monotonic() + timeout
+    day = clips[0].start.date()
+    previous_sizes = {}
+    while time.monotonic() < end:
+        active, success, failed = client.counters()
+        observed = (success - before[1], failed - before[2])
+        if min(observed) < 0 or sum(observed) > len(clips):
+            raise RuntimeError(f"Download-center history changed outside this batch: {observed}")
+        if active == 0 and sum(observed) == len(clips):
+            sizes = {path: path.stat().st_size for path in exports_for_day(root, day)}
+            stable = [path for path, size in sizes.items()
+                      if size and previous_sizes.get(path) == size]
+            if sizes == previous_sizes:
+                missing = [clip for clip in clips if not ledger.reconcile(root, clip, stable)]
+                if len(missing) <= observed[1]:
+                    return observed, missing
+            previous_sizes = sizes
+        time.sleep(1)
+    raise RuntimeError("Batch timed out before download counts and verified files agreed.")
+
+
+def resume_queue(client, ledger, root, day, camera, timeout):
+    ledger.recover_batches()
+    for batch, (before, clips) in ledger.inflight(day, camera).items():
+        now = client.counters()
+        missing = clips
+        if not now[0]:
+            candidates = exports_for_day(root, day)
+            missing = [clip for clip in clips if not ledger.reconcile(root, clip, candidates)]
+        if not missing:
+            ledger.recover_batches()
+            continue
+        if now == before and not now[0]:
+            ledger.finish(batch, missing, len(clips) - len(missing), "submission-not-observed")
+            continue
+        start = time.monotonic()
+        counts, missing = wait_for_batch(client, ledger, root, clips, before, timeout)
+        verified = len(clips) - len(missing)
+        ledger.finish(batch, missing, verified, "partial" if missing else "recovered")
+        logging.info("recovered batch=%s expected=%s downloaded=%s failed=%s verified=%s elapsed=%.2fs",
+                     batch, len(clips), *counts, verified, time.monotonic() - start)
+
+
+def run(args, config, ledger, client):
+    root = Path(config["download_root"]).resolve(strict=True)
+    cameras = client.cameras()
+    if args.camera != "all":
+        if args.camera not in cameras:
+            raise RuntimeError(f"Unknown camera: {args.camera}")
+        cameras = [args.camera]
+    remaining = args.limit
+    retry_session_count = set()
+    for day in dates(args):
+        for camera in cameras:
+            if not args.dry_run:
+                resume_queue(client, ledger, root, day, camera, config["timeout_seconds"])
+            while remaining is None or remaining > 0:
+                if not args.dry_run and client.counters()[0]:
+                    raise RuntimeError("Wait for existing downloads before starting a batch.")
+                clips, seen = collect(client, ledger, root, day, camera,
+                                      min(50, remaining or 50), config["retry_limit"],
+                                      args.dry_run, args.command == "retry")
+                if not args.dry_run:
+                    ledger.recover_batches()
+                logging.info("%s %s visible_unique=%s pending=%s", day, camera, seen, len(clips))
+                if args.dry_run or not clips:
+                    break
+                if any(clip in retry_session_count for clip in clips):
+                    raise RuntimeError("A clip selected for retry has already been attempted in this run.")
+                before = client.counters()
+                if before[0] or client.selected() != len(clips):
+                    raise RuntimeError("Count changed before submission. Download was stopped.")
+                start = time.monotonic()
+                batch = ledger.start(clips, before)
+                client.submit(len(clips))
+                counts, missing = wait_for_batch(
+                    client, ledger, root, clips, before, config["timeout_seconds"])
+                verified = len(clips) - len(missing)
+                ledger.finish(batch, missing, verified, "partial" if missing else "complete")
+                logging.info(
+                    "batch=%s expected=%s selected=%s downloaded=%s failed=%s verified=%s elapsed=%.2fs",
+                    batch, len(clips), len(clips), *counts, verified, time.monotonic() - start,
+                )
+                if args.command == "retry":
+                    retry_session_count.update(clips)
+                if remaining is not None:
+                    remaining -= len(clips)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", default="config.yaml", type=Path)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("observe", help="Read the current cloud edit screen without clicking")
+    commands.add_parser("status")
+    for name in ("run", "retry"):
+        command = commands.add_parser(name)
+        for flag in ("--date", "--start-date", "--end-date"):
+            command.add_argument(flag, type=date.fromisoformat)
+        command.add_argument("--camera", default="all")
+        command.add_argument("--limit", type=int, help="Cap total submissions during a test")
+        mode = command.add_mutually_exclusive_group()
+        mode.add_argument("--dry-run", action="store_true", default=True)
+        mode.add_argument("--execute", action="store_false", dest="dry_run")
+    args = parser.parse_args()
+    if getattr(args, "limit", None) is not None and args.limit < 1:
+        parser.error("--limit must be positive")
+    import yaml
+    with args.config.open(encoding="utf-8") as stream:
+        config = yaml.safe_load(stream)
+    base = args.config.resolve().parent
+    database = base / config["database"]
+    debug = base / config["debug_directory"]
+    texts = [logging.StreamHandler()]
+    if args.command in ("run", "retry"):
+        database.parent.mkdir(parents=True, exist_ok=True)
+        texts.append(logging.FileHandler(database.parent / "run.log", encoding="utf-8"))
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", handlers=texts)
+    if args.command == "status":
+        with Ledger(database) as ledger:
+            rows = ledger.connection.execute(
+                """SELECT date,camera_name,download_status,verification_status,COUNT(*),
+                COALESCE(SUM(file_size),0) FROM recordings GROUP BY 1,2,3,4 ORDER BY 1,2"""
+            ).fetchall()
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+        return
+    if os.name != "nt":
+        parser.error("This command requires a Windows interactive desktop")
+    from client import Client
+    if args.command != "observe" and not args.dry_run and not shutil.which("ffprobe"):
+        parser.error("ffprobe must be on PATH before downloading")
+    with desktop_lock(database), Ledger(database) as ledger:
+        client = Client(config["client_path"], debug)
+        client.dump()
+        if args.command == "observe":
+            client.window.set_focus()
+            _, cards, scroll = client.observe()
+            print(json.dumps({"dpi": client.dpi, "scroll": scroll, "cards": [
+                {"time": card.stamp, "duration": card.duration, "checked": card.checked}
+                for card in cards]}, ensure_ascii=False))
+        else:
+            run(args, config, ledger, client)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (RuntimeError, OSError, ValueError) as error:
+        logging.error("%s", error)
+        raise SystemExit(1) from error

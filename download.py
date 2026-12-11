@@ -1,0 +1,193 @@
+import hashlib
+import re
+import sqlite3
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+from verify import inspect_video
+
+
+@dataclass(frozen=True)
+class Clip:
+    camera: str
+    start: datetime
+    end: datetime
+
+    @classmethod
+    def from_screen(cls, day: date, camera: str, stamp: str, duration: int):
+        start = datetime.fromisoformat(f"{day.isoformat()}T{stamp}")
+        return cls(camera, start, start + timedelta(seconds=duration))
+
+    @property
+    def key(self):
+        camera_id = hashlib.sha256(self.camera.encode("utf-8")).hexdigest()
+        return (self.start.date().isoformat(), camera_id,
+                self.start.isoformat(), self.end.isoformat())
+
+
+def batches(items, limit):
+    if not 1 <= limit <= 50:
+        raise ValueError("Batch size must be in 1..50")
+    for index in range(0, len(items), limit):
+        yield items[index:index + limit]
+
+
+def export_matches(path: Path, clip: Clip):
+    camera = re.sub(r'[<>:"/\\|?*]', "_", clip.camera)
+    match = re.fullmatch(
+        rf"{re.escape(camera)}_(\d{{14}})-(\d{{14}})(?:_\d+)?\.mp4",
+        path.name, re.IGNORECASE,
+    )
+    if not match or match[1] != clip.start.strftime("%Y%m%d%H%M%S"):
+        return False
+    try:
+        end = datetime.strptime(match[2], "%Y%m%d%H%M%S")
+    except ValueError:
+        return False
+    return abs((end - clip.end).total_seconds()) <= 1
+
+
+def exports_for_day(root, day):
+    # TP-LINK may place historical footage in the download day's folder.
+    return list(root.rglob(f"*_{day:%Y%m%d}??????-*.mp4"))
+
+
+class Ledger:
+    def __init__(self, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.connection = sqlite3.connect(path)
+        self.connection.executescript("""
+            CREATE TABLE IF NOT EXISTS recordings (
+                date TEXT, camera_id TEXT, start_time TEXT, end_time TEXT,
+                camera_name TEXT NOT NULL, local_path TEXT, file_size INTEGER,
+                download_status TEXT NOT NULL DEFAULT 'pending',
+                verification_status TEXT NOT NULL DEFAULT 'pending',
+                retry_count INTEGER NOT NULL DEFAULT 0, error_message TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY(date, camera_id, start_time, end_time)
+            );
+            CREATE TABLE IF NOT EXISTS batches (
+                batch_id INTEGER PRIMARY KEY, date TEXT, camera_id TEXT,
+                expected_count INTEGER, selected_count INTEGER,
+                success_count INTEGER, failure_count INTEGER,
+                before_active INTEGER, before_success INTEGER, before_failure INTEGER,
+                batch_status TEXT, started_at TEXT DEFAULT CURRENT_TIMESTAMP, completed_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS batch_items (
+                batch_id INTEGER, date TEXT, camera_id TEXT, start_time TEXT, end_time TEXT,
+                PRIMARY KEY(batch_id, date, camera_id, start_time, end_time)
+            );
+        """)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.connection.close()
+
+    def register(self, clip):
+        self.connection.execute(
+            "INSERT OR IGNORE INTO recordings(date,camera_id,start_time,end_time,camera_name) "
+            "VALUES (?,?,?,?,?)", (*clip.key, clip.camera))
+
+    def start(self, clips, counters):
+        with self.connection:
+            row = self.connection.execute(
+                """INSERT INTO batches(date,camera_id,expected_count,selected_count,
+                before_active,before_success,before_failure,batch_status)
+                VALUES (?,?,?,?,?,?,?,'submitted')""",
+                (*clips[0].key[:2], len(clips), len(clips), *counters))
+            for clip in clips:
+                self.register(clip)
+                self.connection.execute("INSERT INTO batch_items VALUES (?,?,?,?,?)",
+                                        (row.lastrowid, *clip.key))
+                self.connection.execute(
+                    """UPDATE recordings SET download_status='submitted',
+                    retry_count=retry_count+1, updated_at=CURRENT_TIMESTAMP
+                    WHERE (date,camera_id,start_time,end_time)=(?,?,?,?)""", clip.key)
+        return row.lastrowid
+
+    def attempts(self, clip):
+        row = self.connection.execute(
+            "SELECT retry_count FROM recordings WHERE (date,camera_id,start_time,end_time)=(?,?,?,?)",
+            clip.key).fetchone()
+        return row[0] if row else 0
+
+    def done(self, clip):
+        return self.connection.execute(
+            """SELECT 1 FROM recordings WHERE (date,camera_id,start_time,end_time)=(?,?,?,?)
+            AND verification_status='passed'""", clip.key).fetchone() is not None
+
+    def success(self, clip, path, size):
+        with self.connection:
+            self.register(clip)
+            self.connection.execute(
+                """UPDATE recordings SET local_path=?,file_size=?,download_status='success',
+                verification_status='passed',error_message=NULL,updated_at=CURRENT_TIMESTAMP
+                WHERE (date,camera_id,start_time,end_time)=(?,?,?,?)""",
+                (str(path), size, *clip.key))
+
+    def recover_batches(self):
+        with self.connection:
+            self.connection.execute("""
+                UPDATE batches SET batch_status='recovered', success_count=expected_count,
+                    failure_count=0, completed_at=CURRENT_TIMESTAMP
+                WHERE batch_status='submitted' AND expected_count = (
+                    SELECT COUNT(*) FROM batch_items AS i
+                    JOIN recordings AS r USING(date,camera_id,start_time,end_time)
+                    WHERE i.batch_id=batches.batch_id AND r.verification_status='passed'
+                )
+            """)
+
+    def inflight(self, day, camera):
+        rows = self.connection.execute(
+            """SELECT b.batch_id,b.before_active,b.before_success,b.before_failure,
+            r.camera_name,r.start_time,r.end_time
+            FROM batches AS b JOIN batch_items AS i USING(batch_id)
+            JOIN recordings AS r ON (i.date,i.camera_id,i.start_time,i.end_time) =
+                (r.date,r.camera_id,r.start_time,r.end_time)
+            WHERE b.batch_status='submitted' AND b.date=? AND r.camera_name=?
+            ORDER BY b.batch_id,r.start_time""", (day.isoformat(), camera)).fetchall()
+        grouped = {}
+        for batch, active, success, fail, name, start, end in rows:
+            counters, clips = grouped.setdefault(batch, ((active, success, fail), []))
+            clips.append(Clip(name, datetime.fromisoformat(start), datetime.fromisoformat(end)))
+        return grouped
+
+    def finish(self, batch, missing, successful, status):
+        with self.connection:
+            for clip in missing:
+                self.connection.execute(
+                    """UPDATE recordings SET download_status='failed',verification_status='failed',
+                    error_message=?,updated_at=CURRENT_TIMESTAMP
+                    WHERE (date,camera_id,start_time,end_time)=(?,?,?,?)""", (status, *clip.key))
+            self.connection.execute(
+                """UPDATE batches SET success_count=?,failure_count=?,batch_status=?,
+                completed_at=CURRENT_TIMESTAMP WHERE batch_id=?""",
+                (successful, len(missing), status, batch))
+
+    def reconcile(self, root, clip, candidates):
+        matches = [path for path in candidates if export_matches(path, clip)]
+        recorded = self.connection.execute(
+            """SELECT local_path,file_size FROM recordings
+            WHERE (date,camera_id,start_time,end_time)=(?,?,?,?) AND verification_status='passed'""",
+            clip.key).fetchone()
+        for path in matches:
+            try:
+                size = path.stat().st_size
+            except OSError:
+                continue
+            if recorded and recorded == (str(path.relative_to(root)), size):
+                return True
+            result = inspect_video(path)
+            if result["valid"] and abs(result["seconds"] - (clip.end - clip.start).total_seconds()) <= 2:
+                self.success(clip, path.relative_to(root), result["bytes"])
+                return True
+        if recorded:
+            with self.connection:
+                self.connection.execute(
+                    """UPDATE recordings SET verification_status='pending'
+                    WHERE (date,camera_id,start_time,end_time)=(?,?,?,?)""", clip.key)
+        return False

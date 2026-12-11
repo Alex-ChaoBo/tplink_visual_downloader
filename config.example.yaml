@@ -1,0 +1,7 @@
+client_path: 'C:\Software\Surveillance\TP-LINK Surveillance.exe'
+download_root: 'D:\TP-Link\cloud'
+database: state/downloads.sqlite3
+debug_directory: debug
+timeout_seconds: 600
+retry_limit: 3
+

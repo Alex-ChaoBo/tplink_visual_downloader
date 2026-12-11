@@ -1,0 +1,8 @@
+pywinauto==0.6.9
+pywin32==312
+opencv-python==4.11.0.86
+numpy==1.26.4
+Pillow==11.3.0
+PyYAML==6.0.2
+rapidocr-onnxruntime==1.4.4
+onnxruntime==1.19.2
