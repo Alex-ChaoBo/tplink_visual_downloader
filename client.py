@@ -18,6 +18,7 @@ from pywinauto.uia_element_info import UIAElementInfo
 
 from vision import Vision, annotate
 
+COUNTER_IDS = ("btnDownloading", "btnDownloadSuccess", "btnDownloadFail")
 
 class Client:
     def __init__(self, executable, debug):
@@ -34,7 +35,7 @@ class Client:
         self.vision = Vision()
         self.ids = {
             name: f"SurveillanceSystem.VideoDownloadWidget.mainWidget.widget.{name}"
-            for name in ("btnDownloading", "btnDownloadSuccess", "btnDownloadFail")
+            for name in COUNTER_IDS
         }
 
     def control(self, suffix, optional=False):
@@ -49,6 +50,12 @@ class Client:
         items = [item for item in search
                  if item.element_info.automation_id.rsplit(".", 1)[-1] == suffix
                  and item.is_visible()]
+        if not items and suffix in COUNTER_IDS:
+            # Qt may expose the download popup as a separate top-level window.
+            roots = Desktop(backend="uia").windows(process=self.window.process_id())
+            items = [item for root in roots for item in root.descendants()
+                     if item.element_info.automation_id.rsplit(".", 1)[-1] == suffix
+                     and item.is_visible()]
         # A Qt popup can be exposed through overlapping providers.
         unique = {tuple((r.left, r.top, r.right, r.bottom)): item
                   for item in items for r in [item.rectangle()]}
@@ -306,21 +313,25 @@ class Client:
 
     def counters(self):
         last_error = None
-        for _ in range(3):
+        for attempt in range(1, 4):
             try:
                 return self.read_counters()
             except RuntimeError as error:
+                logging.warning("Download center attempt %d/3: %s", attempt, error)
                 last_error = error
-                time.sleep(1)
-        raise RuntimeError("Could not read download-center counters after 3 attempts.") from last_error
+                if attempt < 3:
+                    time.sleep(1)
+        raise RuntimeError(f"Could not read download-center counters after 3 attempts: {last_error}") from last_error
 
     def read_counters(self):
         button = self.control("btnDownload")
         if self.control("btnDownloading", optional=True) is None:
+            logging.info("Opening the download center")
             button.click_input()
         result = []
         try:
-            for name in ("btnDownloading", "btnDownloadSuccess", "btnDownloadFail"):
+            for name in COUNTER_IDS:
+                logging.info("Waiting for download-center control %s", name)
                 label = self.wait_control(name, 5).window_text()
                 match = re.search(r"\((\d+)\)", label)
                 if not match:
