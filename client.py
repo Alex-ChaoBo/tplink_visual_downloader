@@ -1,4 +1,5 @@
 import ctypes
+import logging
 import re
 import time
 from datetime import datetime
@@ -107,6 +108,7 @@ class Client:
             edit = self.control("btnBatchEdit", optional=True)
             tree = self.control("cloudStorageTreeView", optional=True)
             if edit and edit.is_enabled() and tree and time.monotonic() - switched >= 2:
+                logging.info("Clicking Edit")
                 edit.click_input()
                 break
             if self.cloud_empty():
@@ -118,15 +120,21 @@ class Client:
             time.sleep(0.4)
         else:
             raise RuntimeError("The cloud recording list did not become ready.")
+        logging.info("Edit clicked. Waiting for the cloud recording grid")
         tree = self.wait_control("cloudStorageTreeView", 25)
+        logging.info("Recording grid ready: %s, DPI=%d", tree.rectangle(), self.dpi)
         if tree.rectangle().height() < 295 * self.dpi / 96:
+            logging.info("Expanding the recording grid")
             self.control("btnExpand").click_input()
             time.sleep(0.5)
             if self.control("cloudStorageTreeView").rectangle().height() < 230 * self.dpi / 96:
                 raise RuntimeError("Expand the cloud list to show at least two complete rows.")
+        logging.info("Returning to the top of the recording list")
         self.rewind()
+        logging.info("Checking for existing selections")
         selected = self.selected()
         if selected:
+            logging.info("Clearing %d existing selections", selected)
             self.clear_selection(selected)
             self.rewind()
         return True
@@ -243,11 +251,19 @@ class Client:
         return groups[0] if len(groups) == 1 else None
 
     def observe(self, strict=False):
+        logging.info("Capturing the cloud recording grid")
         rect, image, scroll = self.frame()
+        start = time.monotonic()
+        logging.info("Running card OCR on %dx%d pixels (DPI=%d, scroll=%s)",
+                     image.shape[1], image.shape[0], self.dpi, scroll)
         cards, uncertain = self.vision.read(image, self.dpi, at_bottom=scroll in (-1, 100))
+        logging.info("OCR finished in %.1fs: %d recognized, %d unreadable",
+                     time.monotonic() - start, len(cards), len(uncertain))
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         if not strict or uncertain or not cards:
-            annotate(image, cards, uncertain, self.debug / "screenshots" / f"{stamp}.png")
+            path = self.debug / "screenshots" / f"{stamp}.png"
+            annotate(image, cards, uncertain, path)
+            logging.info("Debug screenshot: %s", path)
         if strict and (uncertain or not cards):
             raise RuntimeError(f"Recognition uncertain: {len(cards)} recognized, {len(uncertain)} unreadable.")
         return rect, cards, scroll

@@ -33,6 +33,8 @@ def dates(args):
 
 
 def collect(client, ledger, root, day, camera, limit, retry_limit, dry_run, only_failed):
+    logging.info("%s %s: opening cloud recordings (%s)", day, camera,
+                 "dry run" if dry_run else "execute")
     if client.open_day(day, camera) is False:
         return [], 0
     found = set()
@@ -40,7 +42,9 @@ def collect(client, ledger, root, day, camera, limit, retry_limit, dry_run, only
     previous = set()
     no_progress = 0
     # Every new batch starts at the top, and existing files are reconciled before selecting.
+    logging.info("Scanning existing exports for %s", day)
     candidates = exports_for_day(root, day)
+    logging.info("Found %d existing file(s) for %s", len(candidates), day)
     while True:
         rect, cards, scroll = client.observe(strict=True)
         identities = [Clip.from_screen(day, camera, card.stamp, card.duration) for card in cards]
@@ -52,6 +56,7 @@ def collect(client, ledger, root, day, camera, limit, retry_limit, dry_run, only
             raise RuntimeError("Scroll lost screen overlap. An unseen row may have been skipped.")
         if any(clip not in selected and card.checked for clip, card in zip(identities, cards)):
             raise RuntimeError("Client has unexpected checked clips.")
+        logging.info("Checking this screen for already downloaded clips and new selections")
         for clip, card in zip(identities, cards):
             if clip in found:
                 continue
@@ -71,6 +76,7 @@ def collect(client, ledger, root, day, camera, limit, retry_limit, dry_run, only
             if not dry_run:
                 if any(export_matches(path, clip) for path in candidates):
                     raise RuntimeError("An existing export failed verification. Download stopped to preserve it.")
+                logging.info("Selecting clip %s (%d/%d)", card.stamp, len(selected) + 1, limit)
                 client.select(rect, card, len(selected) + 1)
             selected.append(clip)
             if not dry_run and len(selected) == limit:
@@ -85,6 +91,7 @@ def collect(client, ledger, root, day, camera, limit, retry_limit, dry_run, only
                 raise RuntimeError("Scrolling did not reveal another row.")
         else:
             no_progress = 0
+        logging.info("Scrolling the recording list (%d unique clips seen)", len(found))
         client.advance(rect)
         previous = visible
 
@@ -93,9 +100,15 @@ def wait_for_batch(client, ledger, root, clips, before, timeout):
     end = time.monotonic() + timeout
     day = clips[0].start.date()
     previous_sizes = {}
+    last_report = None
     while time.monotonic() < end:
         active, success, failed = client.counters()
         observed = (success - before[1], failed - before[2])
+        progress = (active, *observed)
+        if progress != last_report:
+            logging.info("Download center: active=%d succeeded=%d failed=%d expected=%d",
+                         *progress, len(clips))
+            last_report = progress
         if min(observed) < 0 or sum(observed) > len(clips):
             raise RuntimeError(f"Download-center history changed outside this batch: {observed}")
         if active == 0 and sum(observed) == len(clips):
@@ -164,6 +177,7 @@ def run(args, config, ledger, client):
                     raise RuntimeError("Count changed before submission. Download was stopped.")
                 start = time.monotonic()
                 batch = ledger.start(clips, before)
+                logging.info("Submitting batch %s (%d selected)", batch, len(clips))
                 client.submit(len(clips))
                 counts, missing = wait_for_batch(
                     client, ledger, root, clips, before, config["timeout_seconds"])
