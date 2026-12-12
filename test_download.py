@@ -79,9 +79,9 @@ class DownloadTests(unittest.TestCase):
         args = SimpleNamespace(camera="camera", limit=2, command="run", dry_run=False,
                                date=day, start_date=None, end_date=None)
 
-        def scan(*_args, excluded=(), anchor=None):
+        def scan(*_args, excluded=(), resume_after=()):
             events.append("scan")
-            self.assertEqual(anchor, first if excluded else None)
+            self.assertEqual(list(resume_after), [first] if excluded else [])
             return ([second] if first in excluded else [first]), 1
 
         def wait(*_args):
@@ -299,16 +299,23 @@ class DownloadTests(unittest.TestCase):
                 replay.clicks.clear()
                 with patch.object(ledger, "attempts", wraps=ledger.attempts) as attempts:
                     tail, _ = collect(replay, ledger, root, day, camera, 1, 3, False, False,
-                                      anchor=first[-1])
+                                      resume_after=first)
                     attempts.assert_called_once_with(tail[0])
                 self.assertEqual(replay.clicks, [50])
                 self.assertEqual(len(tail), 1)
                 self.assertEqual(replay.opened, 1)
 
                 replay.clicks.clear()
-                replay.page = 0  # The client reset its viewport after submission.
+                replay.page = 0  # Earlier clips are visible, but the last clip is off-screen.
                 tail, _ = collect(replay, ledger, root, day, camera, 1, 3, False, False,
-                                  excluded=set(first), anchor=first[-1])
+                                  excluded=set(first), resume_after=first)
+                self.assertEqual(replay.opened, 1)
+                self.assertEqual(replay.clicks, [50])
+
+                replay.clicks.clear()
+                replay.page = 0
+                tail, _ = collect(replay, ledger, root, day, camera, 1, 3, False, False,
+                                  excluded=set(first), resume_after=first[40:])
                 self.assertEqual(replay.opened, 2)
                 self.assertEqual(replay.clicks, [50])
 
