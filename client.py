@@ -17,6 +17,7 @@ from pywinauto.timings import Timings
 from pywinauto.uia_defines import IUIA, NoPatternInterfaceError
 from pywinauto.uia_element_info import UIAElementInfo
 
+from download import QueueLimitError
 from vision import Vision, annotate
 
 COUNTER_IDS = ("btnDownloading", "btnDownloadSuccess", "btnDownloadFail")
@@ -82,6 +83,7 @@ class Client:
         (self.debug / "controls.tsv").write_text("\n".join(lines), encoding="utf-8")
 
     def cameras(self):
+        self.show_device_list()
         names = [row.window_text() for row in self.control("deviceListWidget").children()
                  if row.element_info.control_type == "ListItem"]
         if not names or any(not name for name in names) or len(set(names)) != len(names):
@@ -90,8 +92,10 @@ class Client:
 
     def open_day(self, day, camera):
         self.window.set_focus()
+        self.pause_playback()
         if self.control("btnComplete", optional=True):
             self.control("btnComplete").click_input()
+        self.show_device_list()
         for key, value in zip(("etYear", "etMonth", "etDay"), (day.year, day.month, day.day)):
             field = self.control(key)
             if int(field.get_value()) != value:
@@ -100,12 +104,7 @@ class Client:
         actual = tuple(int(self.control(key).get_value()) for key in ("etYear", "etMonth", "etDay"))
         if actual != (day.year, day.month, day.day):
             raise RuntimeError(f"Date was not accepted: {actual}")
-        rows = [row for row in self.control("deviceListWidget").children()
-                if row.window_text() == camera]
-        if len(rows) != 1:
-            raise RuntimeError(f"Camera unavailable: {camera}")
-        rows[0].click_input(double=True)
-        self.confirm_camera(rows[0], camera)
+        self.open_camera(camera)
         cloud = self.control("btnCloudRecord")
         if not cloud.is_selected():
             cloud.click_input()
@@ -129,6 +128,7 @@ class Client:
         else:
             raise RuntimeError("The cloud recording list did not become ready.")
         logging.info("Edit clicked. Waiting for the cloud recording grid")
+        self.pause_playback()
         tree = self.wait_control("cloudStorageTreeView", 25)
         logging.info("Recording grid ready: %s, DPI=%d", tree.rectangle(), self.dpi)
         if tree.rectangle().height() < 295 * self.dpi / 96:
@@ -147,10 +147,54 @@ class Client:
             self.rewind()
         return True
 
-    def confirm_camera(self, row, camera):
+    def pause_playback(self):
+        play = self.control("btnPlay", optional=True)
+        if play is None or not play.is_enabled():
+            return
+        try:
+            state = play.get_toggle_state()
+        except NoPatternInterfaceError:
+            logging.warning("Playback control did not expose a toggle state")
+            return
+        if state == 1:
+            play.click_input()
+            if self.control("btnPlay").get_toggle_state() != 0:
+                raise RuntimeError("Could not confirm that playback paused.")
+            logging.info("Paused active playback")
+
+    def open_camera(self, camera):
+        deadline = time.monotonic() + 12
+        next_click = 0
+        attempts = 0
+        while time.monotonic() < deadline:
+            devices = self.control("deviceListWidget", optional=True)
+            rows = [] if devices is None else [
+                row for row in devices.children() if row.window_text() == camera
+            ]
+            if len(rows) > 1:
+                raise RuntimeError(f"Camera name is ambiguous: {camera}")
+            if rows:
+                row = rows[0]
+                if attempts and self.camera_is_selected(row):
+                    return
+                if attempts < 3 and time.monotonic() >= next_click:
+                    row.click_input(double=True)
+                    attempts += 1
+                    next_click = time.monotonic() + 2
+            time.sleep(0.2)
+        raise RuntimeError(f"Could not confirm the selected camera: {camera}")
+
+    def show_device_list(self):
+        grid = self.control("cloudStorageTreeView", optional=True)
+        expand = self.control("btnExpand", optional=True)
+        if grid is not None and expand is not None and grid.rectangle().height() >= 295 * self.dpi / 96:
+            logging.info("Reducing recording grid height to expose device rows")
+            expand.click_input()
+
+    def camera_is_selected(self, row):
         try:
             if row.is_selected():
-                return
+                return True
         except NoPatternInterfaceError:
             pass
         rect = row.rectangle()
@@ -160,8 +204,7 @@ class Client:
             pixel = win32gui.GetPixel(dc, x, y)
         finally:
             win32gui.ReleaseDC(0, dc)
-        if ((pixel >> 16) & 255) - (pixel & 255) < 20:
-            raise RuntimeError(f"Could not confirm the selected camera: {camera}")
+        return ((pixel >> 16) & 255) - (pixel & 255) >= 20
 
     def cloud_empty(self):
         page = self.control("cloudRecordPage", optional=True)
@@ -261,6 +304,13 @@ class Client:
     def observe(self, strict=False):
         logging.info("Capturing the cloud recording grid")
         rect, image, scroll = self.frame()
+        if not image.any():
+            path = self.debug / "screenshots" / f"{datetime.now():%Y%m%d-%H%M%S-%f}-black.png"
+            annotate(image, [], [], path)
+            raise RuntimeError(
+                f"The recording grid capture is entirely black. Restore the unlocked desktop "
+                f"and foreground client before resuming. Screenshot: {path}"
+            )
         start = time.monotonic()
         logging.info("Running card OCR on %dx%d pixels (DPI=%d, scroll=%s)",
                      image.shape[1], image.shape[0], self.dpi, scroll)
@@ -391,5 +441,36 @@ class Client:
         if self.control("btnDownloading", optional=True) is not None:
             raise RuntimeError("Download center is covering the replay page.")
         self.control("btnDownloadRecord").click_input()
+        deadline = time.monotonic() + 2
+        while True:
+            if self.dismiss_queue_limit():
+                raise QueueLimitError("Client reported the download queue limit.")
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.2)
         if self.selected() != 0:
             raise RuntimeError("Client did not clear the selection after submission.")
+
+    def dismiss_queue_limit(self):
+        windows = Desktop(backend="uia").windows(process=self.window.process_id())
+        dialogs = [window for window in windows if window.handle != self.window.handle and window.is_visible()]
+        dialogs.extend(self.window.descendants(control_type="Window"))
+        for dialog in dialogs:
+            if not dialog.is_visible():
+                continue
+            labels = [dialog.window_text()] + [
+                item.window_text() for item in dialog.descendants(control_type="Text")
+            ]
+            message = " ".join(labels)
+            if not ("下载" in message and re.search(r"(?<!\d)50(?!\d)", message)
+                    and re.search(r"超过|上限|最多|已满|不能", message)):
+                continue
+            buttons = [item for item in dialog.descendants(control_type="Button")
+                       if item.window_text().strip().replace("&", "") in {"确定", "知道了", "OK"}
+                       and item.is_visible() and item.is_enabled()]
+            if len(buttons) != 1:
+                raise RuntimeError("Download-limit dialog needs manual dismissal; batch state preserved.")
+            buttons[0].click_input()
+            logging.warning("Dismissed explicit 50-item download-limit dialog")
+            return True
+        return False

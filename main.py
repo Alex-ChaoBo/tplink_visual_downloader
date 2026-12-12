@@ -2,14 +2,13 @@ import argparse
 import json
 import logging
 import os
-import shutil
 import time
 from contextlib import contextmanager
 from datetime import date, timedelta
 from itertools import groupby
 from pathlib import Path
 
-from download import Clip, Ledger, export_matches, exports_for_day
+from download import Clip, Ledger, QueueLimitError, exports_for_day
 
 
 def select_screen(client, rect, pairs, pending, selected, limit, scroll, first_screen):
@@ -61,6 +60,21 @@ def dates(args):
     return [first + timedelta(days=offset) for offset in range((last - first).days + 1)]
 
 
+def requested_cameras(value, available):
+    if value.strip() == "all":
+        return available
+    names = list(dict.fromkeys(name.strip() for name in value.split(",")))
+    unknown = [name or "(empty)" for name in names if name not in available or name == "all"]
+    if unknown:
+        raise RuntimeError(f"Unknown camera: {', '.join(unknown)}")
+    return names
+
+
+def queue_capacity(counters):
+    active, _, failed = counters
+    return max(0, 50 - active - failed)
+
+
 def collect(client, ledger, root, day, camera, limit, retry_limit, dry_run, only_failed):
     logging.info("%s %s: opening cloud recordings (%s)", day, camera,
                  "dry run" if dry_run else "execute")
@@ -106,7 +120,12 @@ def collect(client, ledger, root, day, camera, limit, retry_limit, dry_run, only
             if dry_run:
                 selected.append(clip)
                 continue
-            if any(export_matches(path, clip) for path in candidates):
+            matches = ledger.match_exports(root, clip, candidates)
+            if len(matches) > 1:
+                ledger.confirmation(clip)
+                logging.warning("Ambiguous existing exports for %s %s", camera, clip.start)
+                continue
+            if matches:
                 raise RuntimeError("An existing export failed verification. Download stopped to preserve it.")
             pending.add(clip)
         if pending:
@@ -149,7 +168,7 @@ def wait_for_batch(client, ledger, root, clips, before, timeout):
             stable = [path for path, size in sizes.items()
                       if size and previous_sizes.get(path) == size]
             if sizes == previous_sizes:
-                missing = [clip for clip in clips if not ledger.reconcile(root, clip, stable)]
+                missing = [clip for clip in clips if not ledger.reconcile(root, clip, stable, stable=True)]
                 if len(missing) <= observed[1]:
                     return observed, missing
             previous_sizes = sizes
@@ -169,8 +188,10 @@ def resume_queue(client, ledger, root, day, camera, timeout):
             ledger.recover_batches()
             continue
         if now == before and not now[0]:
-            ledger.finish(batch, missing, len(clips) - len(missing), "submission-not-observed")
-            continue
+            time.sleep(1)
+            if client.counters() == before:
+                ledger.finish(batch, missing, len(clips) - len(missing), "submission-not-observed")
+                continue
         start = time.monotonic()
         counts, missing = wait_for_batch(client, ledger, root, clips, before, timeout)
         verified = len(clips) - len(missing)
@@ -181,22 +202,25 @@ def resume_queue(client, ledger, root, day, camera, timeout):
 
 def run(args, config, ledger, client):
     root = Path(config["download_root"]).resolve(strict=True)
-    cameras = client.cameras()
-    if args.camera != "all":
-        if args.camera not in cameras:
-            raise RuntimeError(f"Unknown camera: {args.camera}")
-        cameras = [args.camera]
+    cameras = requested_cameras(args.camera, client.cameras())
     remaining = args.limit
     retry_session_count = set()
     for day in dates(args):
         for camera in cameras:
+            batch_ceiling = 50
             if not args.dry_run:
                 resume_queue(client, ledger, root, day, camera, config["timeout_seconds"])
             while remaining is None or remaining > 0:
-                if not args.dry_run and client.counters()[0]:
-                    raise RuntimeError("Wait for existing downloads before starting a batch.")
+                capacity = 50
+                if not args.dry_run:
+                    counters = client.counters()
+                    if counters[0]:
+                        raise RuntimeError("Wait for existing downloads before starting a batch.")
+                    capacity = queue_capacity(counters)
+                    if not capacity:
+                        raise RuntimeError("Download queue is full, including failed entries.")
                 clips, seen = collect(client, ledger, root, day, camera,
-                                      min(50, remaining or 50), config["retry_limit"],
+                                      min(capacity, batch_ceiling, remaining or 50), config["retry_limit"],
                                       args.dry_run, args.command == "retry")
                 if not args.dry_run:
                     ledger.recover_batches()
@@ -206,12 +230,27 @@ def run(args, config, ledger, client):
                 if any(clip in retry_session_count for clip in clips):
                     raise RuntimeError("A clip selected for retry has already been attempted in this run.")
                 before = client.counters()
-                if before[0] or client.selected() != len(clips):
+                if before[0] or queue_capacity(before) < len(clips) or client.selected() != len(clips):
                     raise RuntimeError("Count changed before submission. Download was stopped.")
                 start = time.monotonic()
                 batch = ledger.start(clips, before)
                 logging.info("Submitting batch %s (%d selected)", batch, len(clips))
-                client.submit(len(clips))
+                try:
+                    client.submit(len(clips))
+                except QueueLimitError:
+                    time.sleep(1)
+                    if client.counters() != before or client.selected() != len(clips):
+                        raise RuntimeError(
+                            "Queue limit appeared after a possible partial submission. "
+                            f"Batch {batch} was preserved for reconciliation."
+                        )
+                    ledger.reject(batch, clips)
+                    if len(clips) == 1:
+                        raise RuntimeError("The client rejected even one new clip; queue is full.")
+                    batch_ceiling = len(clips) // 2
+                    logging.warning("Queue rejected the entire batch; reducing batch cap to %d",
+                                    batch_ceiling)
+                    continue
                 counts, missing = wait_for_batch(
                     client, ledger, root, clips, before, config["timeout_seconds"])
                 verified = len(clips) - len(missing)
@@ -266,8 +305,6 @@ def main():
     if os.name != "nt":
         parser.error("This command requires a Windows interactive desktop")
     from client import Client
-    if args.command != "observe" and not args.dry_run and not shutil.which("ffprobe"):
-        parser.error("ffprobe must be on PATH before downloading")
     with desktop_lock(database), Ledger(database) as ledger:
         client = Client(config["client_path"], debug)
         client.dump()

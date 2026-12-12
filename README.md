@@ -20,11 +20,14 @@ Copy-Item config.example.yaml config.yaml
 ```powershell
 .\.venv\Scripts\python.exe main.py run --date 2026-12-09 --camera "12.7CD-13" --limit 1 --execute
 .\.venv\Scripts\python.exe main.py run --start-date 2026-12-08 --end-date 2026-12-09 --camera all --execute
+.\.venv\Scripts\python.exe main.py run --start-date 2026-12-08 --end-date 2026-12-09 --camera '盖1,盖2,12.7CD-13' --execute
 .\.venv\Scripts\python.exe main.py retry --date 2026-12-09 --camera "12.7CD-13" --execute
 .\.venv\Scripts\python.exe -B -m unittest discover
 ```
 
-下载程序使用独立的 `state/downloads.sqlite3` 和 `state/run.log`。摄像头在当前 UIA 中按唯一显示名识别，改名后应视为新的 ID。客户端可能把历史录像写入实际下载当天的子目录，所以程序从整个导出根目录按文件名中的录像日期、摄像头和起止时间匹配。通过 ffprobe 后才记录成功。客户端成功、失败的计数增量需要和文件核验一致。可以用 Ctrl+C 中断脚本，再用相同日期和设备参数重跑。脚本会先对账数据库里已提交的批次，再尝试清理遗留勾选和扫描剩余录像。遇到无法确认的选择或疑似损坏的旧文件会停下来。已下载文件路径相对 `download_root` 保存，项目数据库和录像目录可以搬迁。
+逗号分隔的摄像头名称会按输入顺序执行并去重。未知摄像头会在提交下载前报错。默认串行下载，失败队列项按占位计入 50 条容量，常规运行默认最多尝试同一段 3 次。若出现超限弹窗，只有确认整批未入队时才缩小批次重试。
+
+下载程序使用独立的 `state/downloads.sqlite3` 和 `state/run.log`。历史录像可能落在实际下载日期的目录。程序在导出根目录按摄像头和录像日期查找，优先用精确开始时间，其次接受 ±2 秒内唯一的候选。文件非空且连续两次大小一致后记成功。多个候选记为待确认，ffprobe 可独立抽检。可以用 Ctrl+C 中断，再用相同参数重跑，程序会先对账已提交批次。数据库保存相对下载根目录的路径。
 
 当前实际环境为 Windows 客户端 4.11.11.1619、Python 3.9.21、ffprobe 6.1.1。初次只观察时的窗口截图为 1788×1056，DPI 96（100%），云录像树区域为 1699×478。程序按当前窗口矩形定位。不同客户端缩放或主题先重跑 `observe`。OpenCV 只在录像列表裁剪区域工作，缩略图截图保存在本地。
 

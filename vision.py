@@ -5,6 +5,8 @@ import cv2
 import numpy as np
 from rapidocr_onnxruntime import RapidOCR
 
+STAMP = r"(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d"
+
 
 @dataclass(frozen=True)
 class Card:
@@ -37,7 +39,7 @@ class Vision:
             return "", 0
         results, _ = self.ocr.text_rec(crops)
         (length_text, length_score), (time_text, time_score) = results
-        stamp = re.match(r"\d{2}:\d{2}:\d{2}(?!\d)", time_text.strip())
+        stamp = re.match(STAMP + r"(?!\d)", time_text.strip())
         if stamp and min(length_score, time_score) >= 0.72:
             return stamp[0], self.duration(length_text)
         return "", 0
@@ -92,7 +94,7 @@ class Vision:
                 up = cv2.resize(patch, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
                 words, _ = self.ocr(up)
                 strings = [str(word[1]).strip() for word in words or [] if word[2] >= 0.70]
-                stamps = [m for text in strings for m in re.findall(r"\b\d{2}:\d{2}:\d{2}\b", text)]
+                stamps = [m for text in strings for m in re.findall(r"\b" + STAMP + r"\b", text)]
                 lengths = [length for text in strings if (length := self.duration(text))]
                 if len(stamps) == 1 and len(lengths) == 1:
                     stamp, length = stamps[0], lengths[0]

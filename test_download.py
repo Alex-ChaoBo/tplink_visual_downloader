@@ -3,12 +3,149 @@ from pathlib import Path
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
-from download import Clip, Ledger, export_matches, exports_for_day, batches
-from main import collect, dates, select_screen
+from download import Clip, Ledger, QueueLimitError, export_matches, export_candidates, exports_for_day, batches
+from main import collect, dates, select_screen, requested_cameras, queue_capacity, resume_queue, run
 
 
 class DownloadTests(unittest.TestCase):
+    def test_requested_cameras_preserve_order_and_validate_every_name(self):
+        self.assertEqual(requested_cameras(" b, a,b ", ["a", "b"]), ["b", "a"])
+        self.assertEqual(requested_cameras("all", ["a", "b"]), ["a", "b"])
+        with self.assertRaisesRegex(RuntimeError, "unknown"):
+            requested_cameras("a,unknown", ["a", "b"])
+
+    def test_failed_entries_reserve_queue_capacity(self):
+        self.assertEqual(queue_capacity((0, 900, 2)), 48)
+        self.assertEqual(queue_capacity((2, 900, 2)), 46)
+        self.assertEqual(queue_capacity((0, 900, 55)), 0)
+
+    def test_rejected_batch_does_not_consume_recording_attempt(self):
+        clip = Clip.from_screen(date(2026, 12, 9), "camera", "00:00:10", 20)
+        with tempfile.TemporaryDirectory() as folder:
+            with Ledger(Path(folder) / "state.db") as ledger:
+                batch = ledger.start([clip], (0, 50, 2))
+                self.assertEqual(ledger.attempts(clip), 1)
+                ledger.reject(batch, [clip])
+                self.assertEqual(ledger.attempts(clip), 0)
+                self.assertEqual(ledger.inflight(clip.start.date(), clip.camera), {})
+
+    def test_queue_popup_reduces_batch_after_complete_rejection(self):
+        day = date(2026, 12, 9)
+        clips = [Clip.from_screen(day, "camera", f"00:00:{second:02}", 10) for second in range(4)]
+        client = Mock()
+        client.cameras.return_value = ["camera"]
+        client.counters.return_value = (0, 25, 2)
+        client.selected.side_effect = (4, 4, 2)
+        client.submit.side_effect = (QueueLimitError(), None)
+        args = SimpleNamespace(camera="all", limit=4, command="run", dry_run=False,
+                               date=day, start_date=None, end_date=None)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            config = dict(download_root=root, timeout_seconds=5, retry_limit=3)
+            with Ledger(root / "state.db") as ledger, patch(
+                "main.collect", side_effect=[(clips, 4), (clips[:2], 2), ([], 4)]
+            ) as scan, patch("main.wait_for_batch", return_value=((2, 0), [])):
+                run(args, config, ledger, client)
+                self.assertEqual([call.args[5] for call in scan.call_args_list], [4, 2, 2])
+                self.assertEqual(ledger.attempts(clips[2]), 0)
+
+    def test_queue_popup_with_possible_partial_submission_keeps_batch(self):
+        day = date(2026, 12, 9)
+        clips = [Clip.from_screen(day, "camera", f"00:00:{second:02}", 10) for second in range(2)]
+        client = Mock()
+        client.cameras.return_value = ["camera"]
+        client.counters.side_effect = [(0, 25, 2), (0, 25, 2), (1, 25, 2)]
+        client.selected.return_value = 2
+        client.submit.side_effect = QueueLimitError()
+        args = SimpleNamespace(camera="all", limit=2, command="run", dry_run=False,
+                               date=day, start_date=None, end_date=None)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            config = dict(download_root=root, timeout_seconds=5, retry_limit=3)
+            with Ledger(root / "state.db") as ledger, patch(
+                "main.collect", return_value=(clips, 2)
+            ) as scan, patch("main.time.sleep"):
+                with self.assertRaisesRegex(RuntimeError, "possible partial submission"):
+                    run(args, config, ledger, client)
+                scan.assert_called_once()
+                client.submit.assert_called_once_with(2)
+                self.assertEqual(ledger.inflight(day, "camera"), {1: ((0, 25, 2), clips)})
+
+    def test_capacity_checked_again_after_selecting(self):
+        day = date(2026, 12, 9)
+        clips = [Clip.from_screen(day, "camera", f"00:00:{second:02}", 10) for second in range(2)]
+        client = Mock()
+        client.cameras.return_value = ["camera"]
+        client.counters.side_effect = [(0, 25, 48), (0, 25, 49)]
+        args = SimpleNamespace(camera="camera", limit=2, command="run", dry_run=False,
+                               date=day, start_date=None, end_date=None)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            config = dict(download_root=root, timeout_seconds=5, retry_limit=3)
+            with Ledger(root / "state.db") as ledger, patch("main.collect", return_value=(clips, 2)):
+                with self.assertRaisesRegex(RuntimeError, "Count changed before submission"):
+                    run(args, config, ledger, client)
+                client.submit.assert_not_called()
+                self.assertEqual(ledger.inflight(day, "camera"), {})
+
+    def test_resume_waits_for_active_job_and_stable_export_without_resubmitting(self):
+        day = date(2026, 12, 9)
+        clip = Clip.from_screen(day, "camera", "00:00:10", 20)
+        client = Mock()
+        client.counters.side_effect = [(1, 25, 2), (1, 25, 2)] + [(0, 26, 2)] * 3
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / "camera_20261209000010-20261209000030_0.mp4"
+            path.touch()
+            database = root / "state.db"
+            with Ledger(database) as ledger:
+                ledger.start([clip], (0, 25, 2))
+            with Ledger(database) as ledger, patch(
+                "main.time.sleep", side_effect=lambda _: path.write_bytes(b"completed test export")
+            ):
+                resume_queue(client, ledger, root, day, "camera", 5)
+                self.assertTrue(ledger.done(clip))
+                self.assertEqual(ledger.inflight(day, "camera"), {})
+                self.assertGreaterEqual(client.counters.call_count, 4)
+                client.submit.assert_not_called()
+
+    def test_automatic_run_leaves_exhausted_failure_for_manual_retry(self):
+        day = date(2026, 12, 9)
+        clip = Clip.from_screen(day, "camera", "00:00:10", 20)
+        client = Mock()
+        client.observe.return_value = (None, [
+            SimpleNamespace(stamp="00:00:10", duration=20, checked=False)
+        ], -1)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with Ledger(root / "state.db") as ledger:
+                for failed in (0, 1, 2):
+                    batch = ledger.start([clip], (0, 25, failed))
+                    ledger.finish(batch, [clip], 0, "partial")
+                self.assertEqual(collect(client, ledger, root, day, clip.camera, 50, 3, False, False),
+                                 ([], 1))
+                client.select.assert_not_called()
+                self.assertEqual(collect(client, ledger, root, day, clip.camera, 50, 3, False, True),
+                                 ([clip], 1))
+                client.select.assert_called_once()
+
+    def test_export_prefers_exact_start_and_flags_ambiguous_nearby_files(self):
+        clip = Clip.from_screen(date(2026, 12, 9), "camera", "00:00:10", 20)
+        exact = Path("camera_20261209000010-20261209000034_0.mp4")
+        nearby = [Path(f"camera_202612090000{second}-20261209000032_0.mp4")
+                  for second in (11, 12)]
+        self.assertEqual(export_candidates(clip, [*nearby, exact]), [exact])
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            paths = [root / path for path in nearby]
+            for path in paths:
+                path.write_bytes(b"video")
+            with Ledger(root / "state.db") as ledger:
+                self.assertFalse(ledger.reconcile(root, clip, paths, stable=True))
+                row = ledger.connection.execute("SELECT verification_status FROM recordings").fetchone()
+                self.assertEqual(row, ("review",))
     def test_complete_hour_uses_one_click_and_partial_hour_uses_single_clicks(self):
         class Replay:
             def __init__(self):

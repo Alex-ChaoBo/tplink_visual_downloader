@@ -1,11 +1,14 @@
 import hashlib
 import re
 import sqlite3
+import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from verify import inspect_video
+
+class QueueLimitError(RuntimeError):
+    pass
 
 
 @dataclass(frozen=True)
@@ -33,19 +36,36 @@ def batches(items, limit):
         yield items[index:index + limit]
 
 
-def export_matches(path: Path, clip: Clip):
+def export_times(path: Path, clip: Clip):
     camera = re.sub(r'[<>:"/\\|?*]', "_", clip.camera)
     match = re.fullmatch(
         rf"{re.escape(camera)}_(\d{{14}})-(\d{{14}})(?:_\d+)?\.mp4",
         path.name, re.IGNORECASE,
     )
-    if not match or match[1] != clip.start.strftime("%Y%m%d%H%M%S"):
-        return False
+    if not match or match[1][:8] != clip.start.strftime("%Y%m%d"):
+        return None
     try:
-        end = datetime.strptime(match[2], "%Y%m%d%H%M%S")
+        return tuple(datetime.strptime(value, "%Y%m%d%H%M%S") for value in match.groups())
     except ValueError:
-        return False
-    return abs((end - clip.end).total_seconds()) <= 1
+        return None
+
+
+def export_matches(path: Path, clip: Clip):
+    times = export_times(path, clip)
+    return bool(times and times[0] == clip.start and abs((times[1] - clip.end).total_seconds()) <= 1)
+
+
+def export_candidates(clip, candidates):
+    exact, nearby = [], []
+    for path in candidates:
+        times = export_times(path, clip)
+        if times:
+            delta = abs((times[0] - clip.start).total_seconds())
+            if delta == 0:
+                exact.append(path)
+            elif delta <= 2:
+                nearby.append(path)
+    return exact or nearby
 
 
 def exports_for_day(root, day):
@@ -162,32 +182,68 @@ class Ledger:
                 self.connection.execute(
                     """UPDATE recordings SET download_status='failed',verification_status='failed',
                     error_message=?,updated_at=CURRENT_TIMESTAMP
-                    WHERE (date,camera_id,start_time,end_time)=(?,?,?,?)""", (status, *clip.key))
+                    WHERE (date,camera_id,start_time,end_time)=(?,?,?,?)
+                    AND verification_status<>'review'""", (status, *clip.key))
             self.connection.execute(
                 """UPDATE batches SET success_count=?,failure_count=?,batch_status=?,
                 completed_at=CURRENT_TIMESTAMP WHERE batch_id=?""",
                 (successful, len(missing), status, batch))
 
-    def reconcile(self, root, clip, candidates):
-        matches = [path for path in candidates if export_matches(path, clip)]
+    def confirmation(self, clip):
+        with self.connection:
+            self.register(clip)
+            self.connection.execute(
+                """UPDATE recordings SET download_status='review', verification_status='review',
+                error_message='Ambiguous export match', updated_at=CURRENT_TIMESTAMP
+                WHERE (date,camera_id,start_time,end_time)=(?,?,?,?)""", clip.key)
+
+    def reject(self, batch, clips):
+        with self.connection:
+            self.connection.execute(
+                """UPDATE batches SET batch_status='rejected',success_count=0,failure_count=0,
+                completed_at=CURRENT_TIMESTAMP WHERE batch_id=?""", (batch,))
+            self.connection.executemany(
+                """UPDATE recordings SET download_status='pending',retry_count=retry_count-1,
+                updated_at=CURRENT_TIMESTAMP WHERE (date,camera_id,start_time,end_time)=(?,?,?,?)""",
+                [clip.key for clip in clips])
+
+    def reconcile(self, root, clip, candidates, stable=False):
+        matches = self.match_exports(root, clip, candidates)
+        if len(matches) > 1:
+            self.confirmation(clip)
+            return False
         recorded = self.connection.execute(
             """SELECT local_path,file_size FROM recordings
             WHERE (date,camera_id,start_time,end_time)=(?,?,?,?) AND verification_status='passed'""",
             clip.key).fetchone()
         for path in matches:
+            relative = str(path.relative_to(root))
             try:
                 size = path.stat().st_size
+                if not size:
+                    continue
+                if recorded == (relative, size):
+                    return True
+                if not stable:
+                    time.sleep(0.25)
+                    if path.stat().st_size != size:
+                        continue
             except OSError:
                 continue
-            if recorded and recorded == (str(path.relative_to(root)), size):
-                return True
-            result = inspect_video(path)
-            if result["valid"] and abs(result["seconds"] - (clip.end - clip.start).total_seconds()) <= 2:
-                self.success(clip, path.relative_to(root), result["bytes"])
-                return True
+            self.success(clip, relative, size)
+            return True
         if recorded:
             with self.connection:
                 self.connection.execute(
                     """UPDATE recordings SET verification_status='pending'
                     WHERE (date,camera_id,start_time,end_time)=(?,?,?,?)""", clip.key)
         return False
+
+    def match_exports(self, root, clip, candidates):
+        matches = export_candidates(clip, candidates)
+        if not matches:
+            return []
+        claimed = {row[0] for row in self.connection.execute(
+            """SELECT local_path FROM recordings WHERE date=? AND camera_id=?
+            AND verification_status='passed' AND (start_time,end_time)<>(?,?)""", clip.key)}
+        return [path for path in matches if str(path.relative_to(root)) not in claimed]
