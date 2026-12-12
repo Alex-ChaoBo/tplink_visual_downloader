@@ -1,4 +1,5 @@
 import re
+from collections import OrderedDict
 from dataclasses import dataclass
 
 import cv2
@@ -21,6 +22,8 @@ class Card:
 class Vision:
     def __init__(self):
         self.ocr = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1)
+        self.labels = OrderedDict()
+        self.cache_hits = 0
 
     @staticmethod
     def duration(text):
@@ -44,7 +47,34 @@ class Vision:
             return stamp[0], self.duration(length_text)
         return "", 0
 
+    def read_label(self, patch, scale):
+        key = (scale, patch.shape, patch.tobytes())
+        if key in self.labels:
+            self.labels.move_to_end(key)
+            self.cache_hits += 1
+            return self.labels[key]
+        stamp, length = self.recognize_card(patch, scale)
+        if not stamp or not length:
+            up = cv2.resize(patch, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+            words, _ = self.ocr(up)
+            strings = [str(word[1]).strip() for word in words or [] if word[2] >= 0.70]
+            stamps = [m for text in strings for m in re.findall(r"\b" + STAMP + r"\b", text)]
+            lengths = [length for text in strings if (length := self.duration(text))]
+            if len(stamps) == 1 and len(lengths) == 1:
+                stamp, length = stamps[0], lengths[0]
+        if not stamp or not length:
+            for offset in (-5, 4):
+                stamp, length = self.recognize_card(patch, scale, offset)
+                if stamp and length:
+                    break
+        if stamp and length:
+            self.labels[key] = (stamp, length)
+            if len(self.labels) > 4096:
+                self.labels.popitem(last=False)
+        return stamp, length
+
     def read(self, image, dpi, at_bottom=False):
+        self.cache_hits = 0
         scale = dpi / 96
         h, w = image.shape[:2]
         # The hour controls are left of the first card; exclude that gutter.
@@ -89,20 +119,7 @@ class Vision:
             patch = image[label_y-round(16*scale):label_y+round(19*scale),
                           left:min(right, left+round(113*scale))]
             box = (left, top, right, label_y + round(18 * scale))
-            stamp, length = self.recognize_card(patch, scale)
-            if not stamp or not length:
-                up = cv2.resize(patch, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
-                words, _ = self.ocr(up)
-                strings = [str(word[1]).strip() for word in words or [] if word[2] >= 0.70]
-                stamps = [m for text in strings for m in re.findall(r"\b" + STAMP + r"\b", text)]
-                lengths = [length for text in strings if (length := self.duration(text))]
-                if len(stamps) == 1 and len(lengths) == 1:
-                    stamp, length = stamps[0], lengths[0]
-            if not stamp or not length:
-                for offset in (-5, 4):
-                    stamp, length = self.recognize_card(patch, scale, offset)
-                    if stamp and length:
-                        break
+            stamp, length = self.read_label(patch, scale)
             if not stamp or not length:
                 uncertain.append(box)
                 continue

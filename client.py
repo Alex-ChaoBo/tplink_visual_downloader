@@ -315,8 +315,8 @@ class Client:
         logging.info("Running card OCR on %dx%d pixels (DPI=%d, scroll=%s)",
                      image.shape[1], image.shape[0], self.dpi, scroll)
         cards, uncertain = self.vision.read(image, self.dpi, at_bottom=scroll in (-1, 100))
-        logging.info("OCR finished in %.1fs: %d recognized, %d unreadable",
-                     time.monotonic() - start, len(cards), len(uncertain))
+        logging.info("OCR finished in %.1fs: %d recognized (%d reused), %d unreadable",
+                     time.monotonic() - start, len(cards), self.vision.cache_hits, len(uncertain))
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         if not strict or uncertain or not cards:
             path = self.debug / "screenshots" / f"{stamp}.png"
