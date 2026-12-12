@@ -75,7 +75,8 @@ def queue_capacity(counters):
     return max(0, 50 - active - failed)
 
 
-def collect(client, ledger, root, day, camera, limit, retry_limit, dry_run, only_failed):
+def collect(client, ledger, root, day, camera, limit, retry_limit, dry_run, only_failed,
+            excluded=()):
     logging.info("%s %s: opening cloud recordings (%s)", day, camera,
                  "dry run" if dry_run else "execute")
     if client.open_day(day, camera) is False:
@@ -105,6 +106,8 @@ def collect(client, ledger, root, day, camera, limit, retry_limit, dry_run, only
             if clip in found:
                 continue
             found.add(clip)
+            if clip in excluded:
+                continue
             if not dry_run:
                 with ledger.connection:
                     ledger.register(clip)
@@ -208,6 +211,7 @@ def run(args, config, ledger, client):
     for day in dates(args):
         for camera in cameras:
             batch_ceiling = 50
+            staged = None
             if not args.dry_run:
                 resume_queue(client, ledger, root, day, camera, config["timeout_seconds"])
             while remaining is None or remaining > 0:
@@ -219,9 +223,14 @@ def run(args, config, ledger, client):
                     capacity = queue_capacity(counters)
                     if not capacity:
                         raise RuntimeError("Download queue is full, including failed entries.")
-                clips, seen = collect(client, ledger, root, day, camera,
-                                      min(capacity, batch_ceiling, remaining or 50), config["retry_limit"],
-                                      args.dry_run, args.command == "retry")
+                limit = min(capacity, batch_ceiling, remaining or 50)
+                if staged is not None and 0 < len(staged[0]) <= limit:
+                    clips, seen = staged
+                else:
+                    clips, seen = collect(client, ledger, root, day, camera, limit,
+                                          config["retry_limit"], args.dry_run,
+                                          args.command == "retry")
+                staged = None
                 if not args.dry_run:
                     ledger.recover_batches()
                 logging.info("%s %s visible_unique=%s pending=%s", day, camera, seen, len(clips))
@@ -251,6 +260,20 @@ def run(args, config, ledger, client):
                     logging.warning("Queue rejected the entire batch; reducing batch cap to %d",
                                     batch_ceiling)
                     continue
+                left = None if remaining is None else remaining - len(clips)
+                stage_error = None
+                if (args.command == "run" and config.get("overlap_selection", True)
+                        and (left is None or left > 0)):
+                    logging.info("Preparing the next selection while batch %s downloads", batch)
+                    try:
+                        staged = collect(
+                            client, ledger, root, day, camera,
+                            min(queue_capacity(before), batch_ceiling, left or 50),
+                            config["retry_limit"], False, False, excluded=set(clips),
+                        )
+                    except RuntimeError as error:
+                        stage_error = error
+                        logging.warning("Next selection stopped; reconciling current batch first: %s", error)
                 counts, missing = wait_for_batch(
                     client, ledger, root, clips, before, config["timeout_seconds"])
                 verified = len(clips) - len(missing)
@@ -263,6 +286,8 @@ def run(args, config, ledger, client):
                     retry_session_count.update(clips)
                 if remaining is not None:
                     remaining -= len(clips)
+                if stage_error is not None:
+                    raise stage_error
 
 
 def main():

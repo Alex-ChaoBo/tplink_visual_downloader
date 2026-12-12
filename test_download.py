@@ -43,13 +43,43 @@ class DownloadTests(unittest.TestCase):
                                date=day, start_date=None, end_date=None)
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            config = dict(download_root=root, timeout_seconds=5, retry_limit=3)
+            config = dict(download_root=root, timeout_seconds=5, retry_limit=3, overlap_selection=False)
             with Ledger(root / "state.db") as ledger, patch(
                 "main.collect", side_effect=[(clips, 4), (clips[:2], 2), ([], 4)]
             ) as scan, patch("main.wait_for_batch", return_value=((2, 0), [])):
                 run(args, config, ledger, client)
                 self.assertEqual([call.args[5] for call in scan.call_args_list], [4, 2, 2])
                 self.assertEqual(ledger.attempts(clips[2]), 0)
+
+    def test_default_run_selects_next_batch_before_waiting_and_skips_inflight(self):
+        day = date(2026, 12, 9)
+        first, second = [Clip.from_screen(day, "camera", f"00:00:{second:02}", 10)
+                         for second in (10, 20)]
+        client = Mock()
+        client.cameras.return_value = ["camera"]
+        client.counters.side_effect = [(0, 25, 49)] * 5
+        client.selected.return_value = 1
+        events = []
+        client.submit.side_effect = lambda count: events.append("submit")
+        args = SimpleNamespace(camera="camera", limit=2, command="run", dry_run=False,
+                               date=day, start_date=None, end_date=None)
+
+        def scan(*_args, excluded=()):
+            events.append("scan")
+            return ([second] if first in excluded else [first]), 1
+
+        def wait(*_args):
+            events.append("wait")
+            return (1, 0), []
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            config = dict(download_root=root, timeout_seconds=5, retry_limit=3)
+            with Ledger(root / "state.db") as ledger, patch(
+                "main.collect", side_effect=scan
+            ), patch("main.wait_for_batch", side_effect=wait):
+                run(args, config, ledger, client)
+        self.assertEqual(events, ["scan", "submit", "scan", "wait", "submit", "wait"])
 
     def test_queue_popup_with_possible_partial_submission_keeps_batch(self):
         day = date(2026, 12, 9)
