@@ -6,10 +6,25 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from download import Clip, Ledger, QueueLimitError, export_matches, export_candidates, exports_for_day, batches
-from main import collect, dates, select_screen, requested_cameras, queue_capacity, resume_queue, run
+from main import collect, dates, select_screen, requested_cameras, queue_capacity, resume_queue, run, wait_for_batch
 
 
 class DownloadTests(unittest.TestCase):
+    def test_manual_retry_does_not_abort_or_count_other_batches_files(self):
+        day = date(2026, 12, 9)
+        clip = Clip.from_screen(day, "camera", "00:00:10", 20)
+        client = Mock()
+        client.counters.side_effect = [(41, 34, 0), (0, 49, 0), (0, 49, 0)]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / "camera_20261209000010-20261209000030_0.mp4"
+            path.write_bytes(b"completed test export")
+            with Ledger(root / "state.db") as ledger, patch("main.time.sleep"):
+                self.assertEqual(wait_for_batch(client, ledger, root, [clip], (0, 25, 18), 5),
+                                 ((1, 0), []))
+                self.assertTrue(ledger.done(clip))
+                client.submit.assert_not_called()
+
     def test_requested_cameras_preserve_order_and_validate_every_name(self):
         self.assertEqual(requested_cameras(" b, a,b ", ["a", "b"]), ["b", "a"])
         self.assertEqual(requested_cameras("all", ["a", "b"]), ["a", "b"])

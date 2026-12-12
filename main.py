@@ -154,8 +154,9 @@ def collect(client, ledger, root, day, camera, limit, retry_limit, dry_run, only
 def wait_for_batch(client, ledger, root, clips, before, timeout):
     end = time.monotonic() + timeout
     day = clips[0].start.date()
-    previous_sizes = {}
+    previous_sizes = None
     last_report = None
+    file_only = False
     while time.monotonic() < end:
         active, success, failed = client.counters()
         observed = (success - before[1], failed - before[2])
@@ -164,18 +165,26 @@ def wait_for_batch(client, ledger, root, clips, before, timeout):
             logging.info("Download center: active=%d succeeded=%d failed=%d expected=%d",
                          *progress, len(clips))
             last_report = progress
-        if min(observed) < 0 or sum(observed) > len(clips):
-            raise RuntimeError(f"Download-center history changed outside this batch: {observed}")
-        if active == 0 and sum(observed) == len(clips):
+        if not file_only and (min(observed) < 0 or sum(observed) > len(clips)):
+            file_only = True
+            logging.warning("Download-center counters changed outside this batch (%s). "
+                            "Waiting for the queue to empty and checking this batch's files.", observed)
+        if active == 0 and (file_only or sum(observed) == len(clips)):
             sizes = {path: path.stat().st_size for path in exports_for_day(root, day)}
-            stable = [path for path, size in sizes.items()
-                      if size and previous_sizes.get(path) == size]
             if sizes == previous_sizes:
+                stable = [path for path, size in sizes.items() if size]
                 missing = [clip for clip in clips if not ledger.reconcile(root, clip, stable, stable=True)]
-                if len(missing) <= observed[1]:
+                if file_only and not missing:
+                    return (len(clips), 0), []
+                if not file_only and len(missing) <= observed[1]:
                     return observed, missing
             previous_sizes = sizes
+        else:
+            previous_sizes = None
         time.sleep(1)
+    if file_only:
+        raise RuntimeError("Queue history changed and some batch files could not be confirmed. "
+                           "The outstanding batch was preserved for resume.")
     raise RuntimeError("Batch timed out before download counts and verified files agreed.")
 
 
@@ -212,6 +221,7 @@ def run(args, config, ledger, client):
         for camera in cameras:
             batch_ceiling = 50
             staged = None
+            overlap_selection = config.get("overlap_selection", True)
             if not args.dry_run:
                 resume_queue(client, ledger, root, day, camera, config["timeout_seconds"])
             while remaining is None or remaining > 0:
@@ -262,7 +272,7 @@ def run(args, config, ledger, client):
                     continue
                 left = None if remaining is None else remaining - len(clips)
                 stage_error = None
-                if (args.command == "run" and config.get("overlap_selection", True)
+                if (args.command == "run" and overlap_selection
                         and (left is None or left > 0)):
                     logging.info("Preparing the next selection while batch %s downloads", batch)
                     try:
@@ -286,7 +296,10 @@ def run(args, config, ledger, client):
                     retry_session_count.update(clips)
                 if remaining is not None:
                     remaining -= len(clips)
-                if stage_error is not None:
+                if stage_error is not None and "btnCloudRecord" in str(stage_error):
+                    logging.warning("Returning to serial selection for this camera after the cloud tab changed.")
+                    overlap_selection = False
+                elif stage_error is not None:
                     raise stage_error
 
 
