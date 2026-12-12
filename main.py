@@ -76,21 +76,41 @@ def queue_capacity(counters):
 
 
 def collect(client, ledger, root, day, camera, limit, retry_limit, dry_run, only_failed,
-            excluded=()):
-    logging.info("%s %s: opening cloud recordings (%s)", day, camera,
-                 "dry run" if dry_run else "execute")
-    if client.open_day(day, camera) is False:
-        return [], 0
+            excluded=(), *, anchor=None):
+    frame = None
+    if anchor is not None:
+        try:
+            current = client.observe(strict=True)
+        except RuntimeError as error:
+            logging.warning("Could not read the current recording grid: %s", error)
+        else:
+            if any(Clip.from_screen(day, camera, card.stamp, card.duration) == anchor
+                   for card in current[1]):
+                frame = current
+                logging.info("%s %s: continuing from the current recording grid", day, camera)
+        if frame is None:
+            logging.info("Previous batch's last clip is unavailable; reopening the recording list")
+    if frame is None:
+        logging.info("%s %s: opening cloud recordings (%s)", day, camera,
+                     "dry run" if dry_run else "execute")
+        if client.open_day(day, camera) is False:
+            return [], 0
     found = set()
+    if frame is not None:
+        for card in frame[1]:
+            clip = Clip.from_screen(day, camera, card.stamp, card.duration)
+            found.add(clip)
+            if clip == anchor:
+                break
     selected = []
     previous = set()
     no_progress = 0
-    # Every new batch starts at the top, and existing files are reconciled before selecting.
     logging.info("Scanning existing exports for %s", day)
     candidates = exports_for_day(root, day)
     logging.info("Found %d existing file(s) for %s", len(candidates), day)
     while True:
-        rect, cards, scroll = client.observe(strict=True)
+        rect, cards, scroll = frame if frame is not None else client.observe(strict=True)
+        frame = None
         identities = [Clip.from_screen(day, camera, card.stamp, card.duration) for card in cards]
         visible = set(identities)
         if len(visible) != len(identities):
@@ -221,6 +241,7 @@ def run(args, config, ledger, client):
         for camera in cameras:
             batch_ceiling = 50
             staged = None
+            anchor = None
             overlap_selection = config.get("overlap_selection", True)
             if not args.dry_run:
                 resume_queue(client, ledger, root, day, camera, config["timeout_seconds"])
@@ -234,12 +255,15 @@ def run(args, config, ledger, client):
                     if not capacity:
                         raise RuntimeError("Download queue is full, including failed entries.")
                 limit = min(capacity, batch_ceiling, remaining or 50)
-                if staged is not None and 0 < len(staged[0]) <= limit:
+                if staged is not None and len(staged[0]) <= limit:
                     clips, seen = staged
                 else:
+                    if staged is not None:
+                        # Reopen the list to clear a selection that no longer fits.
+                        anchor = None
                     clips, seen = collect(client, ledger, root, day, camera, limit,
                                           config["retry_limit"], args.dry_run,
-                                          args.command == "retry")
+                                          args.command == "retry", anchor=anchor)
                 staged = None
                 if not args.dry_run:
                     ledger.recover_batches()
@@ -267,6 +291,7 @@ def run(args, config, ledger, client):
                     if len(clips) == 1:
                         raise RuntimeError("The client rejected even one new clip; queue is full.")
                     batch_ceiling = len(clips) // 2
+                    anchor = None
                     logging.warning("Queue rejected the entire batch; reducing batch cap to %d",
                                     batch_ceiling)
                     continue
@@ -280,6 +305,7 @@ def run(args, config, ledger, client):
                             client, ledger, root, day, camera,
                             min(queue_capacity(before), batch_ceiling, left or 50),
                             config["retry_limit"], False, False, excluded=set(clips),
+                            anchor=clips[-1],
                         )
                     except RuntimeError as error:
                         stage_error = error
@@ -288,6 +314,10 @@ def run(args, config, ledger, client):
                     client, ledger, root, clips, before, config["timeout_seconds"])
                 verified = len(clips) - len(missing)
                 ledger.finish(batch, missing, verified, "partial" if missing else "complete")
+                if missing:
+                    # The failed clips can be above the current viewport.
+                    staged = None
+                anchor = clips[-1] if args.command == "run" and not missing else None
                 logging.info(
                     "batch=%s expected=%s selected=%s downloaded=%s failed=%s verified=%s elapsed=%.2fs",
                     batch, len(clips), len(clips), *counts, verified, time.monotonic() - start,
@@ -299,6 +329,7 @@ def run(args, config, ledger, client):
                 if stage_error is not None and "btnCloudRecord" in str(stage_error):
                     logging.warning("Returning to serial selection for this camera after the cloud tab changed.")
                     overlap_selection = False
+                    anchor = None
                 elif stage_error is not None:
                     raise stage_error
 

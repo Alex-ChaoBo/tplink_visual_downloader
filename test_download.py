@@ -79,8 +79,9 @@ class DownloadTests(unittest.TestCase):
         args = SimpleNamespace(camera="camera", limit=2, command="run", dry_run=False,
                                date=day, start_date=None, end_date=None)
 
-        def scan(*_args, excluded=()):
+        def scan(*_args, excluded=(), anchor=None):
             events.append("scan")
+            self.assertEqual(anchor, first if excluded else None)
             return ([second] if first in excluded else [first]), 1
 
         def wait(*_args):
@@ -264,8 +265,10 @@ class DownloadTests(unittest.TestCase):
             def __init__(self):
                 self.page = 0
                 self.clicks = []
+                self.opened = 0
 
             def open_day(self, *_):
+                self.opened += 1
                 self.page = 0
 
             def observe(self, strict):
@@ -294,9 +297,20 @@ class DownloadTests(unittest.TestCase):
                     destination.write_bytes(b"already verified")
                     ledger.success(clip, destination.relative_to(root), destination.stat().st_size)
                 replay.clicks.clear()
-                tail, _ = collect(replay, ledger, root, day, camera, 1, 3, False, False)
+                with patch.object(ledger, "attempts", wraps=ledger.attempts) as attempts:
+                    tail, _ = collect(replay, ledger, root, day, camera, 1, 3, False, False,
+                                      anchor=first[-1])
+                    attempts.assert_called_once_with(tail[0])
                 self.assertEqual(replay.clicks, [50])
                 self.assertEqual(len(tail), 1)
+                self.assertEqual(replay.opened, 1)
+
+                replay.clicks.clear()
+                replay.page = 0  # The client reset its viewport after submission.
+                tail, _ = collect(replay, ledger, root, day, camera, 1, 3, False, False,
+                                  excluded=set(first), anchor=first[-1])
+                self.assertEqual(replay.opened, 2)
+                self.assertEqual(replay.clicks, [50])
 
     def test_selection_stops_when_scroll_skips_a_screen(self):
         class Replay:
