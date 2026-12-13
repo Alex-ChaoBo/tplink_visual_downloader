@@ -27,6 +27,7 @@ class Vision:
     def __init__(self, cache=None):
         self.ocr = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1)
         self.labels = OrderedDict()
+        self.previous_labels = {}
         self.templates = {}
         self.durations = {}
         self.template_hits = 0
@@ -222,6 +223,7 @@ class Vision:
             origins[origin] = (x + cw//2, y + ch//2, checked)
         cards = []
         uncertain = []
+        current_labels = {}
         for left, top in sorted(origins, key=lambda p: (round(p[1] / 6), p[0])):
             control = origins[left, top]
             x, y, checked = control or (-1, -1, False)
@@ -232,11 +234,20 @@ class Vision:
             patch = image[label_y-round(16*scale):label_y+round(19*scale),
                           left:min(right, left+round(113*scale))]
             box = (left, top, right, label_y + round(18 * scale))
-            stamp, length = self.read_label(patch, scale)
+            # Reuse only when both text lines at this position are identical.
+            # Checkbox states still come from the new screenshot.
+            key = (dpi, left, top, patch.shape, patch[:, :round(63*scale)].tobytes())
+            cached = getattr(self, "previous_labels", {}).get(key)
+            if cached:
+                self.cache_hits += 1
+                stamp, length = cached
+            else:
+                stamp, length = self.read_label(patch, scale)
             if not stamp or not length:
                 if control is not None:
                     uncertain.append(box)
                 continue
+            current_labels[key] = (stamp, length)
             cards.append(Card(x, y, checked, stamp, length, box,
                               selectable=control is not None))
         if getattr(self, "cache", None):
@@ -246,6 +257,7 @@ class Vision:
                 logging.warning("OCR disk cache disabled: %s", exc)
                 self.cache.close()
                 self.cache = None
+        self.previous_labels = current_labels
         return cards, uncertain
 
 

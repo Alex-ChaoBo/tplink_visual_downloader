@@ -406,12 +406,12 @@ class Stability(unittest.TestCase):
         client = Replay(self.root)
         with Ledger(self.db) as ledger:
             run(self.args, self.config, ledger, client)
-        self.assertEqual(client.submissions, [10] + [5]*8 + [1])
+        self.assertEqual(client.submissions, [20, 20, 11])
         self.assertTrue(self.reports()[0]["complete"])
 
     def test_refill_boundaries(self):
         from main import refill_target
-        self.assertEqual([refill_target(n) for n in (0,4,5,20,21,49)], [5,5,10,10,15,15])
+        self.assertEqual([refill_target(n) for n in (0,10,11,25,26,49)], [20,20,15,15,10,10])
 
     @patch("main.time.sleep")
     def test_idle_recovery_checks_center_once_and_defers_unmatched(self, _):

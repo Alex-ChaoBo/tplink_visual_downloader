@@ -1,4 +1,5 @@
 import ctypes
+from _ctypes import COMError
 import logging
 import re
 import time
@@ -13,7 +14,6 @@ import win32gui
 from PIL import ImageGrab
 from pywinauto import Desktop, mouse
 from pywinauto.controls.uiawrapper import UIAWrapper
-from pywinauto.timings import Timings
 from pywinauto.uia_defines import IUIA, NoPatternInterfaceError
 from pywinauto.uia_element_info import UIAElementInfo
 
@@ -91,6 +91,7 @@ class Client:
         return names
 
     def open_day(self, day, camera):
+        self._grid_tree = None
         self._selection_label = None
         self.window.set_focus()
         self.pause_playback()
@@ -325,16 +326,36 @@ class Client:
         return int(match[0])
 
     def frame(self):
-        tree = self.control("cloudStorageTreeView")
-        rect = tree.rectangle()
-        try:
-            top = tree.iface_scroll.CurrentVerticalScrollPercent
-        except (AttributeError, RuntimeError, NotImplementedError, NoPatternInterfaceError):
-            top = None
+        started = time.monotonic()
+        tree = getattr(self, "_grid_tree", None)
+        if tree is not None:
+            try:
+                rect = tree.rectangle()
+                if rect.width() <= 0 or rect.height() <= 0 or not tree.is_visible():
+                    tree = None
+            except (COMError, RuntimeError, OSError):
+                tree = None
+        if tree is None:
+            tree = self.control("cloudStorageTreeView")
+            self._grid_tree = tree
+            self._grid_scroll = None
+            rect = tree.rectangle()
+        located = time.monotonic()
         image = cv2.cvtColor(np.array(ImageGrab.grab(
             (rect.left, rect.top, rect.right, rect.bottom), all_screens=True)), cv2.COLOR_RGB2BGR)
+        captured = time.monotonic()
+        top = None
+        if self._grid_scroll is not False:
+            try:
+                if self._grid_scroll is None:
+                    self._grid_scroll = tree.iface_scroll
+                top = self._grid_scroll.CurrentVerticalScrollPercent
+            except (AttributeError, RuntimeError, NotImplementedError, NoPatternInterfaceError, COMError):
+                self._grid_scroll = False
         if top is None:
             top = self.scroll_position(image)
+        logging.info("Grid timing: locate=%.3fs capture=%.3fs scroll=%.3fs",
+                     located-started, captured-located, time.monotonic()-captured)
         return rect, image, top
 
     def scroll_position(self, image):
@@ -383,6 +404,7 @@ class Client:
         if strict and (uncertain or not cards):
             if retries:
                 logging.warning("Uncertain grid, recapturing before any further clicks")
+                self._grid_tree = None
                 self.park_pointer()
                 time.sleep(0.65 if retries > 1 else 1.3)
                 return self.observe(strict=True, retries=retries - 1)
@@ -475,12 +497,27 @@ class Client:
         raise RuntimeError("Desktop recovery timed out. Unlock Windows and foreground TP-LINK, then resume.")
 
     def click_selection(self, x, y):
-        delay = Timings.after_clickinput_wait
+        # Adjacent targets are distinct. Avoid waiting a system double-click
+        # interval for every thumbnail, but keep that guard on repeated clicks.
+        now = time.monotonic()
+        previous = getattr(self, "_last_selection", None)
+        if previous and previous[:2] == (x, y):
+            delay = win32gui.GetDoubleClickTime() / 1000 - (now - previous[2])
+            if delay > 0:
+                time.sleep(delay)
+        if win32gui.GetForegroundWindow() != self.window.handle:
+            raise SelectionMismatch("TP-LINK lost focus during selection.")
         try:
-            Timings.after_clickinput_wait = 0.02
-            mouse.click(coords=(x, y))
-        finally:
-            Timings.after_clickinput_wait = delay
+            win32api.SetCursorPos((x, y))
+            if win32api.GetCursorPos() != (x, y):
+                raise SelectionMismatch("Pointer moved during selection.")
+        except win32api.error as error:
+            raise RuntimeError("There is no active desktop required for moving mouse cursor!") from error
+        target = win32gui.WindowFromPoint((x, y))
+        if target != self.window.handle and not win32gui.IsChild(self.window.handle, target):
+            raise SelectionMismatch("Another window is covering the selection target.")
+        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN | win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+        self._last_selection = (x, y, time.monotonic())
 
     def wait_selected(self, expected):
         deadline = time.monotonic() + 8
@@ -675,16 +712,21 @@ class Client:
         started = time.monotonic()
         self.control("btnDownloadRecord").click_input()
         logging.info("Download clicked; confirming selection reset and checking for queue limit")
-        deadline = time.monotonic() + 2
+        clicked = time.monotonic()
+        deadline = clicked + 3
         while True:
-            if self.dismiss_queue_limit():
-                raise QueueLimitError("Client reported the download queue limit.")
-            if self.selected() == 0:
-                logging.info("Submission confirmed after %.2fs", time.monotonic() - started)
+            if self.selected() == 0 and win32gui.GetForegroundWindow() == self.window.handle:
+                logging.info("Submission confirmed: button=%.2fs reset=%.2fs",
+                             clicked - started, time.monotonic() - clicked)
                 return
-            if time.monotonic() >= deadline:
-                raise RuntimeError("Client did not clear the selection after submission.")
-            time.sleep(0.15)
+            if time.monotonic() - clicked >= 0.4:
+                if self.dismiss_queue_limit():
+                    raise QueueLimitError("Client reported the download queue limit.")
+                if time.monotonic() >= deadline:
+                    if self.selected() == 0 and win32gui.GetForegroundWindow() == self.window.handle:
+                        return
+                    raise RuntimeError("Could not confirm selection reset on foreground client.")
+            time.sleep(0.1)
 
     def dismiss_queue_limit(self):
         windows = Desktop(backend="uia").windows(process=self.window.process_id())
