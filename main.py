@@ -33,10 +33,20 @@ def select_screen(client, rect, pairs, pending, selected, limit, scroll, first_s
             if client.select_group(rect, [card for _, card in eligible], expected, hour):
                 selected.extend(clip for clip, _ in eligible)
                 continue
-        for clip, card in eligible[:remaining]:
-            logging.info("Selecting clip %s (%d/%d)", card.stamp, len(selected) + 1, limit)
-            client.select(rect, card, len(selected) + 1)
-            selected.append(clip)
+        targets = eligible[:remaining]
+        for offset in range(0, len(targets), 8):
+            chunk = targets[offset:offset + 8]
+            expected = len(selected) + len(chunk)
+            logging.info("Selecting %d clips from %s (%d/%d)", len(chunk), chunk[0][1].stamp,
+                         expected, limit)
+            if len(chunk) > 1 and hasattr(client, "select_cards"):
+                client.select_cards(rect, [card for _, card in chunk], expected)
+            else:
+                for clip, card in chunk:
+                    client.select(rect, card, len(selected) + 1)
+                    selected.append(clip)
+                continue
+            selected.extend(clip for clip, card in chunk)
 
 
 @contextmanager
@@ -311,7 +321,7 @@ def run(args, config, ledger, client):
             staged = None
             resume_after = ()
             overlap_selection = config.get("overlap_selection", True)
-            refill = config.get("refill_size", 30) if overlap_selection and args.command == "run" else 0
+            refill = config.get("refill_size", 12) if overlap_selection and args.command == "run" else 0
             if type(refill) is not int or not 0 <= refill < 50:
                 raise ValueError("refill_size must be between 0 and 49")
             pending = {}
@@ -443,7 +453,7 @@ def run(args, config, ledger, client):
                                 resume_after = discard_selection(client, resume_after, len(staged[0]))
                                 staged = None
                                 break
-                            time.sleep(1)
+                            time.sleep(3 if current[0] > 10 else 1)
                         else:
                             raise RuntimeError("Timed out waiting for refill capacity.")
                         if staged:

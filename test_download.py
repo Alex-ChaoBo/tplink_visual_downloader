@@ -10,6 +10,23 @@ from main import collect, dates, select_screen, requested_cameras, queue_capacit
 
 
 class DownloadTests(unittest.TestCase):
+    @unittest.skipUnless(__import__("sys").platform == "win32", "Windows client")
+    def test_group_reclicks_only_confirmed_missing_card(self):
+        from client import Client
+        from download import SelectionMismatch
+        from dataclasses import replace
+        from vision import Card
+        cards = [Card(x, 10, False, f"01:00:0{x}", 10, ()) for x in (1, 2)]
+        checked = [replace(card, checked=True) for card in cards]
+        client = Mock()
+        rect = SimpleNamespace(left=0, top=0)
+        client.wait_selected.side_effect = [SelectionMismatch(), None]
+        client.selected.return_value = 1
+        client.observe.side_effect = [(rect, [checked[0], cards[1]], 0), (rect, checked, 0)]
+        with patch("client.time.sleep"):
+            Client.select_cards(client, rect, cards, 2)
+        self.assertEqual([call.args[0] for call in client.click_selection.call_args_list], [1, 2, 2])
+
     def test_preselection_mismatch_rebuilds_after_partial_batch(self):
         from download import SelectionMismatch
         day = date(2026, 12, 11)

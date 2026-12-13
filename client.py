@@ -91,6 +91,7 @@ class Client:
         return names
 
     def open_day(self, day, camera):
+        self._selection_label = None
         self.window.set_focus()
         self.pause_playback()
         if self.control("btnComplete", optional=True):
@@ -267,7 +268,15 @@ class Client:
         raise RuntimeError(f"Timed out waiting for {name}")
 
     def selected(self):
-        match = re.search(r"\d+", self.control("labelSelectedNum").window_text())
+        label = getattr(self, "_selection_label", None)
+        try:
+            value = label.window_text() if label is not None else ""
+        except (OSError, RuntimeError):
+            value = ""
+        if not value:
+            self._selection_label = self.control("labelSelectedNum")
+            value = self._selection_label.window_text()
+        match = re.search(r"\d+", value)
         if not match:
             raise RuntimeError("Could not read selected count.")
         return int(match[0])
@@ -332,6 +341,40 @@ class Client:
 
     def select(self, rect, card, expected):
         self.toggle_card(rect, card, expected, checked=True)
+
+    def select_cards(self, rect, cards, expected):
+        remaining = cards
+        for attempt in range(2):
+            for card in remaining:
+                self.click_selection(rect.left + card.x, rect.top + card.y)
+                time.sleep(0.12)
+            try:
+                self.wait_selected(expected)
+                count_confirmed = True
+            except SelectionMismatch:
+                count_confirmed = False
+                if attempt:
+                    raise
+            current_rect, visible, _ = self.observe(strict=True)
+            if current_rect != rect:
+                raise SelectionMismatch("Recording grid moved during selection.")
+            by_position = {(card.x, card.y): card for card in visible}
+            missing = []
+            for original in cards:
+                current = by_position.get((original.x, original.y))
+                if (current is None or not current.selectable or current.stamp != original.stamp
+                        or current.duration != original.duration):
+                    raise SelectionMismatch("Recording identity changed during selection.")
+                if not current.checked:
+                    missing.append(current)
+            if not missing:
+                if not count_confirmed:
+                    self.wait_selected(expected)
+                return
+            if attempt or self.selected() != expected - len(missing):
+                raise SelectionMismatch("Checkbox states disagree with the selection count.")
+            logging.warning("Retrying %d confirmed unchecked cards", len(missing))
+            remaining = missing
 
     def select_group(self, rect, cards, expected, hour):
         if hour is None:
