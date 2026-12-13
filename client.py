@@ -179,7 +179,7 @@ class Client:
                 if attempts and self.camera_is_selected(row):
                     return
                 if attempts < 3 and time.monotonic() >= next_click:
-                    row.click_input(double=True)
+                    row.click_input()
                     attempts += 1
                     next_click = time.monotonic() + 2
             time.sleep(0.2)
@@ -314,7 +314,7 @@ class Client:
                   if len(group) >= 8]
         return groups[0] if len(groups) == 1 else None
 
-    def observe(self, strict=False):
+    def observe(self, strict=False, *, retries=1):
         logging.info("Capturing the cloud recording grid")
         rect, image, scroll = self.frame()
         if not image.any():
@@ -327,7 +327,8 @@ class Client:
         start = time.monotonic()
         logging.info("Running card OCR on %dx%d pixels (DPI=%d, scroll=%s)",
                      image.shape[1], image.shape[0], self.dpi, scroll)
-        cards, uncertain = self.vision.read(image, self.dpi, at_bottom=scroll in (-1, 100))
+        cards, uncertain = self.vision.read(image, self.dpi, at_bottom=scroll in (-1, 100),
+                                            scrolled=scroll is not None and scroll > 0)
         logging.info("OCR finished in %.1fs: %d recognized (%d reused), %d unreadable",
                      time.monotonic() - start, len(cards), self.vision.cache_hits, len(uncertain))
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
@@ -336,6 +337,10 @@ class Client:
             annotate(image, cards, uncertain, path)
             logging.info("Debug screenshot: %s", path)
         if strict and (uncertain or not cards):
+            if retries:
+                logging.warning("Uncertain grid, recapturing before any further clicks")
+                time.sleep(0.6)
+                return self.observe(strict=True, retries=retries - 1)
             raise RuntimeError(f"Recognition uncertain: {len(cards)} recognized, {len(uncertain)} unreadable.")
         return rect, cards, scroll
 
@@ -487,11 +492,14 @@ class Client:
                     raise RuntimeError(f"Unreadable download-center counter: {name}")
                 result.append(int(match[1]))
         finally:
-            # Qt dismisses the popup on an outside click. Clicking the toggle
-            # itself may dismiss it and immediately open it again.
-            self.control("labelLogo").click_input()
             if self.control("btnDownloading", optional=True) is not None:
-                raise RuntimeError("Download center remained open after dismissal.")
+                button.click_input()
+                deadline = time.monotonic() + 3
+                time.sleep(0.2)
+                while self.control("btnDownloading", optional=True) is not None:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("Download center remained open after dismissal.")
+                    time.sleep(0.15)
         return tuple(result)
 
     def submit(self, expected):

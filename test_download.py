@@ -10,6 +10,21 @@ from main import collect, dates, select_screen, requested_cameras, queue_capacit
 
 
 class DownloadTests(unittest.TestCase):
+    @unittest.skipUnless(__import__("sys").platform == "win32", "Windows vision dependencies")
+    def test_scrolled_grid_excludes_clipped_checkbox_row(self):
+        import numpy as np
+        from vision import Vision
+        vision = Vision.__new__(Vision)
+        image = np.zeros((478, 1207, 3), dtype=np.uint8)
+        controls = [(140 + 172 * i, 0, 16, 14, True) for i in range(7)]
+        controls.append((140, 118, 16, 16, True))
+        with patch.object(vision, "checkboxes", return_value=controls), patch.object(
+            vision, "read_label", return_value=("17:02:09", 15)
+        ) as read:
+            cards, uncertain = vision.read(image, 96, scrolled=True)
+            self.assertEqual((len(cards), len(uncertain), read.call_count), (1, 0, 1))
+            self.assertEqual(cards[0].y, 126)
+
     @unittest.skipUnless(__import__("sys").platform == "win32", "Windows client")
     def test_group_reclicks_only_confirmed_missing_card(self):
         from client import Client

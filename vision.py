@@ -117,7 +117,7 @@ class Vision:
                     and 8 * scale <= h <= 11 * scale and y >= 95 * scale):
                 yield x - round(scale), y - round(95 * scale)
 
-    def read(self, image, dpi, at_bottom=False):
+    def read(self, image, dpi, at_bottom=False, *, scrolled=False):
         self.cache_hits = 0
         scale = dpi / 96
         h, w = image.shape[:2]
@@ -127,6 +127,11 @@ class Vision:
         # Attach click targets separately. Keep unmatched controls as a fallback
         # so an unreadable timestamp on a selectable card cannot silently vanish.
         for x, y, cw, ch, checked in self.checkboxes(image, mask, scale):
+            # The checkbox starts four pixels below the thumbnail. Clamping a
+            # clipped row to zero shifts both OCR crops into the next line.
+            # The caller verifies overlap using the remaining complete rows.
+            if scrolled and y < round(4 * scale):
+                continue
             pos = (max(0, x + cw - round(157 * scale)), max(0, y - round(4 * scale)))
             origin = next((p for p in origins if abs(p[0]-pos[0]) <= 4*scale
                            and abs(p[1]-pos[1]) <= 4*scale), pos)
