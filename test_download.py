@@ -10,6 +10,26 @@ from main import collect, dates, select_screen, requested_cameras, queue_capacit
 
 
 class DownloadTests(unittest.TestCase):
+    def test_preselection_mismatch_rebuilds_after_partial_batch(self):
+        from download import SelectionMismatch
+        day = date(2026, 12, 11)
+        clips = [Clip.from_screen(day, "camera", f"00:00:0{i}", 2) for i in range(3)]
+        client = Mock()
+        client.cameras.return_value = ["camera"]
+        client.counters.return_value = (0, 0, 0)
+        client.selected.side_effect = [2, 1]
+        args = SimpleNamespace(camera="camera", limit=3, command="run", dry_run=False,
+                               date=day, start_date=None, end_date=None)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            config = dict(download_root=root, timeout_seconds=5, retry_limit=3, refill_size=2)
+            with Ledger(root / "state.db") as ledger, patch(
+                "main.collect", side_effect=[(clips[:2], 2), SelectionMismatch("19/20"), (clips[2:], 1)]
+            ) as scan, patch("main.settle_queue", side_effect=[1, 0]):
+                run(args, config, ledger, client)
+                self.assertEqual(scan.call_args.kwargs["resume_after"], ())
+                self.assertEqual([c.args[0] for c in client.submit.call_args_list], [2, 1])
+
     def test_manual_retry_does_not_abort_or_count_other_batches_files(self):
         day = date(2026, 12, 9)
         clip = Clip.from_screen(day, "camera", "00:00:10", 20)

@@ -8,7 +8,7 @@ from datetime import date, timedelta
 from itertools import groupby
 from pathlib import Path
 
-from download import Clip, Ledger, QueueLimitError, exports_for_day
+from download import Clip, Ledger, QueueLimitError, SelectionMismatch, exports_for_day
 
 
 def select_screen(client, rect, pairs, pending, selected, limit, scroll, first_screen):
@@ -307,6 +307,7 @@ def run(args, config, ledger, client):
     for day in dates(args):
         for camera in cameras:
             batch_ceiling = 50
+            selection_failures = 0
             staged = None
             resume_after = ()
             overlap_selection = config.get("overlap_selection", True)
@@ -347,9 +348,18 @@ def run(args, config, ledger, client):
                     if staged is not None:
                         if resume_after:
                             resume_after = discard_selection(client, resume_after, len(staged[0]))
-                    clips, seen = collect(client, ledger, root, day, camera, limit,
-                                          config["retry_limit"], args.dry_run,
-                                          args.command == "retry", resume_after=resume_after)
+                    try:
+                        clips, seen = collect(client, ledger, root, day, camera, limit,
+                                              config["retry_limit"], args.dry_run,
+                                              args.command == "retry", resume_after=resume_after)
+                    except SelectionMismatch as error:
+                        if selection_failures >= 2:
+                            raise
+                        selection_failures += 1
+                        logging.warning("%s Reopening to rebuild selection (%d/2)", error, selection_failures)
+                        staged = None
+                        resume_after = ()
+                        continue
                 staged = None
                 if not args.dry_run:
                     ledger.recover_batches()
@@ -392,6 +402,7 @@ def run(args, config, ledger, client):
                     continue
                 if args.command == "run":
                     resume_after = clips
+                selection_failures = 0
                 left = None if remaining is None else remaining - len(clips)
                 rolling = bool(pending) or (refill > 0 and 50 - before[2] > 1)
                 if rolling:
@@ -415,6 +426,10 @@ def run(args, config, ledger, client):
                     except RuntimeError as error:
                         stage_error = error
                         logging.warning("Next selection stopped; reconciling current batch first: %s", error)
+                        if isinstance(error, SelectionMismatch):
+                            logging.warning("Discarding unsubmitted selection and reopening after reconciliation")
+                            stage_error = None
+                            resume_after = ()
                 if rolling:
                     remaining = left
                     if staged and staged[0]:

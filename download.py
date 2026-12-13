@@ -11,6 +11,10 @@ class QueueLimitError(RuntimeError):
     pass
 
 
+class SelectionMismatch(RuntimeError):
+    """A click has not produced the expected selection state."""
+
+
 @dataclass(frozen=True)
 class Clip:
     camera: str

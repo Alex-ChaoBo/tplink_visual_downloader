@@ -17,7 +17,7 @@ from pywinauto.timings import Timings
 from pywinauto.uia_defines import IUIA, NoPatternInterfaceError
 from pywinauto.uia_element_info import UIAElementInfo
 
-from download import QueueLimitError
+from download import QueueLimitError, SelectionMismatch
 from vision import Vision, annotate
 
 COUNTER_IDS = ("btnDownloading", "btnDownloadSuccess", "btnDownloadFail")
@@ -365,13 +365,19 @@ class Client:
             Timings.after_clickinput_wait = delay
 
     def wait_selected(self, expected):
-        deadline = time.monotonic() + 0.6
+        deadline = time.monotonic() + 8
         actual = self.selected()
-        while actual != expected and time.monotonic() < deadline:
-            time.sleep(0.03)
+        if actual == expected:
+            return
+        logging.warning("Waiting for selection count: actual=%d expected=%d", actual, expected)
+        # Even the first UIA read can take several seconds on a busy VM.
+        for _ in range(40):
+            time.sleep(0.2)
             actual = self.selected()
+            if actual == expected or time.monotonic() >= deadline:
+                break
         if actual != expected:
-            raise RuntimeError(f"Selected count was {actual}, expected {expected}. Download was stopped.")
+            raise SelectionMismatch(f"Selected count was {actual}, expected {expected}.")
 
     def toggle_card(self, rect, card, expected, checked):
         x, y = rect.left + card.x, rect.top + card.y
@@ -380,7 +386,7 @@ class Client:
         self.click_selection(x, y)
         self.wait_selected(expected)
         if self.checkbox_is_blue(x, y) != checked:
-            raise RuntimeError("The checkbox appearance was not confirmed. Download was stopped.")
+            raise SelectionMismatch("The checkbox appearance was not confirmed.")
 
     def checkbox_is_blue(self, x, y):
         step = max(1, round(2 * self.dpi / 96))
