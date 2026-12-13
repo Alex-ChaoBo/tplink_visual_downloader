@@ -6,4 +6,5 @@ timeout_seconds: 600
 retry_limit: 3
 refill_size: 12
 storage_retry_seconds: 45
+desktop_wait_seconds: 15
 

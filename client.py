@@ -449,6 +449,31 @@ class Client:
             raise RuntimeError("Not all intended group checkboxes were checked. Download was stopped.")
         return True
 
+    def wait_desktop(self, timeout):
+        # Probe at the current pointer position without clicking or unlocking.
+        started = time.monotonic()
+        deadline = started + timeout
+        previous = None
+        stationary_since = started
+        logging.warning("Mouse input unavailable; waiting up to %ss for the Windows desktop", timeout)
+        while time.monotonic() < deadline:
+            try:
+                pos = win32api.GetCursorPos()
+                now = time.monotonic()
+                if pos != previous:
+                    previous, stationary_since = pos, now
+                elif (now - stationary_since >= 0.3 and win32gui.GetForegroundWindow() == self.window.handle
+                      and not self.window.is_minimized() and not any(
+                          win32api.GetAsyncKeyState(key) & 0x8000 for key in (1, 2, 4))):
+                    win32api.SetCursorPos(pos)
+                    self._selection_label = None
+                    logging.info("Mouse input restored after %.2fs", time.monotonic() - started)
+                    return
+            except (win32api.error, OSError):
+                pass
+            time.sleep(min(0.15, max(0, deadline - time.monotonic())))
+        raise RuntimeError("Desktop recovery timed out. Unlock Windows and foreground TP-LINK, then resume.")
+
     def click_selection(self, x, y):
         delay = Timings.after_clickinput_wait
         try:

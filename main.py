@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import json
 import logging
 import os
@@ -116,6 +117,8 @@ def find_resume_frame(client, day, camera, anchors, *, seek_back=True):
             previous = set(visible)
             client.retreat(rect)
     except RuntimeError as error:
+        if desktop_lost(error):
+            raise
         logging.warning("Could not confirm the current recording grid: %s", error)
     return None, set()
 
@@ -425,6 +428,27 @@ def resume_queue(client, ledger, root, day, camera, timeout):
                      batch, len(clips), *counts, verified, time.monotonic() - start)
 
 
+def desktop_lost(error):
+    return "no active desktop required for moving mouse cursor" in str(error).lower()
+
+
+def preselect(client, config, *args, **kwargs):
+    for attempt in range(3):
+        try:
+            return collect(client, *args, **kwargs)
+        except RuntimeError as exc:
+            if not desktop_lost(exc) or attempt == 2:
+                raise
+            logging.warning("Preselection interrupted by cursor failure; retaining current downloads")
+            client.wait_desktop(config.get("desktop_wait_seconds", 15))
+            count = client.selected()
+            if count:
+                logging.info("Rebuilding %d unsubmitted selections using fresh card identities", count)
+                client.clear_selection(count, backward=True)
+                client.wait_selected(0)
+            # collect revalidates anchors and excludes every in-flight clip.
+
+
 def recoverable(error):
     return isinstance(error, (SelectionMismatch, GridError)) or str(error).startswith((
         "Recognition uncertain:", "Could not uniquely locate btnCloudRecord.",
@@ -461,7 +485,12 @@ def run(args, config, ledger, client):
                             run_camera(args, config, ledger, client, root, day, camera, budget)
                             break
                         except RuntimeError as exc:
-                            if not recoverable(exc):
+                            if desktop_lost(exc):
+                                client.wait_desktop(config.get("desktop_wait_seconds", 15))
+                                if ledger.inflight(day, camera):
+                                    raise RuntimeError("Mouse input interrupted an outstanding batch; "
+                                                       "resume to reconcile before submitting again.") from exc
+                            elif not recoverable(exc):
                                 raise
                             logging.warning("Recoverable grid failure %s %s (%d/3): %s",
                                             day, camera, attempt+1, exc)
@@ -665,8 +694,8 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
             try:
                 next_size = min(refill, max(1, 49 - before[2])) if rolling else queue_capacity(before)
                 excluded = {c for _, group in pending.values() for c in group} if rolling else set(clips)
-                staged = collect(
-                    client, ledger, root, day, camera,
+                staged = preselect(
+                    client, config, ledger, root, day, camera,
                     min(next_size, batch_ceiling, left or 50),
                     config["retry_limit"], False, False, excluded=excluded,
                     resume_after=clips, wait_for_anchors=True,
@@ -745,8 +774,24 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
             raise stage_error
 
 
+VERSION = "1.0.0"
+RUNTIME_FILES = ("main.py", "client.py", "download.py", "exports.py", "progress.py", "vision.py", "verify.py")
+
+
+def version_label(root=None):
+    root = root or Path(__file__).resolve().parent
+    digest = hashlib.sha256()
+    for name in RUNTIME_FILES:
+        # Git and Windows shares can change line endings during deployment.
+        source = (root / name).read_text(encoding="utf-8")
+        digest.update(name.encode() + b"\0" + source.encode("utf-8") + b"\0")
+    return f"tplink_visual_downloader v{VERSION} (build {digest.hexdigest()[:12]})"
+
+
 def main():
     parser = argparse.ArgumentParser()
+    version = version_label()
+    parser.add_argument("--version", "-V", action="version", version=version)
     parser.add_argument("--config", default="config.yaml", type=Path)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("observe", help="Read the current cloud edit screen without clicking")
@@ -779,6 +824,7 @@ def main():
         texts.append(logging.FileHandler(session_log, mode="x", encoding="utf-8"))
         texts.append(logging.FileHandler(database.parent / "run.log", encoding="utf-8"))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", handlers=texts)
+    logging.info("%s", version)
     if session_log is not None:
         logging.info("本次日志文件 %s", session_log)
         logging.info("Run options: command=%s date=%s start_date=%s end_date=%s camera=%s dry_run=%s limit=%s",

@@ -86,6 +86,16 @@ class Replay:
 
 
 class Stability(unittest.TestCase):
+    def test_version_tracks_runtime_changes_across_windows_copies(self):
+        from main import RUNTIME_FILES, version_label
+        for name in RUNTIME_FILES:
+            (self.root / name).write_bytes(b"source\n")
+        original = version_label(self.root)
+        (self.root / "client.py").write_bytes(b"source\r\n")
+        self.assertEqual(version_label(self.root), original)
+        (self.root / "client.py").write_bytes(b"changed\n")
+        self.assertNotEqual(version_label(self.root), original)
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -334,3 +344,48 @@ class Stability(unittest.TestCase):
                     {batch: ((0, 0, 0), [clip])}, 5), 0)
             self.assertTrue(ledger.done(clip))
             self.assertEqual(ledger.attempts(clip), 1)
+
+    def test_cursor_recovery_rebuilds_before_queue_drains(self):
+        from main import preselect
+        client = Mock()
+        client.selected.return_value = 1
+        exc = RuntimeError("There is no active desktop required for moving mouse cursor!")
+        with patch("main.collect", side_effect=[exc, ([clip_at(4)], 2)]) as collect:
+            result = preselect(client, {}, excluded={clip_at(3)}, resume_after=[clip_at(3)])
+        self.assertEqual(result, ([clip_at(4)], 2))
+        self.assertEqual(collect.call_args_list[0], collect.call_args_list[1])
+        client.wait_desktop.assert_called_once_with(15)
+        client.clear_selection.assert_called_once_with(1, backward=True)
+        client.wait_selected.assert_called_once_with(0)
+        client.submit.assert_not_called()
+
+    def test_desktop_timeout_never_clicks(self):
+        from main import preselect
+        client = Mock()
+        client.wait_desktop.side_effect = RuntimeError("timeout")
+        with patch("main.collect", side_effect=RuntimeError(
+                "There is no active desktop required for moving mouse cursor!")):
+            with self.assertRaisesRegex(RuntimeError, "timeout"):
+                preselect(client, {})
+        client.clear_selection.assert_not_called()
+        client.submit.assert_not_called()
+
+    def test_mouse_recovery_waits_for_still_pointer_then_retries_quickly(self):
+        from client import Client
+        client = Client.__new__(Client)
+        client.window = Mock(handle=22)
+        client.window.is_minimized.return_value = False
+        clock = [0.0]
+        def tick(delay):
+            clock[0] += delay
+        with patch("client.time.monotonic", side_effect=lambda: clock[0]), patch(
+            "client.time.sleep", side_effect=tick), patch("client.win32api") as api, patch(
+            "client.win32gui.GetForegroundWindow", return_value=22):
+            api.error = OSError
+            api.GetCursorPos.side_effect = [(1, 2), (2, 3)] + [(4, 5)] * 10
+            api.GetAsyncKeyState.return_value = 0
+            api.SetCursorPos.side_effect = [OSError(), None]
+            client.wait_desktop(15)
+            self.assertEqual(api.SetCursorPos.call_count, 2)
+            self.assertGreaterEqual(clock[0], 0.75)
+            self.assertLess(clock[0], 1)
