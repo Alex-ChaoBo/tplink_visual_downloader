@@ -74,24 +74,12 @@ class Vision:
                 self.labels.popitem(last=False)
         return stamp, length
 
-    def read(self, image, dpi, at_bottom=False):
-        self.cache_hits = 0
-        scale = dpi / 96
-        h, w = image.shape[:2]
-        # The hour controls are left of the first card; exclude that gutter.
-        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        mask = cv2.inRange(gray, 99, 255)
+    @staticmethod
+    def checkboxes(image, mask, scale):
         contours, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
         candidates = []
         for contour in contours:
             x, y, cw, ch = cv2.boundingRect(contour)
-            # Queued cards replace the trailing checkbox with a white clock
-            # at the leading edge. Keep their identities for scroll overlap.
-            if (14 * scale <= cw <= 18 * scale and 14 * scale <= ch <= 18 * scale
-                    and 0.13 < cv2.contourArea(contour) / (cw * ch) < 0.24):
-                clock = gray[y:y+ch, x:x+cw]
-                if 0.22 < (clock > 200).mean() < 0.38 and np.median(clock) < 80:
-                    candidates.append((x + round(137 * scale), y, cw, ch, None))
             if x < 62 * scale or not (12 * scale <= cw <= 21 * scale and
                                       12 * scale <= ch <= 21 * scale and abs(cw - ch) <= 2):
                 continue
@@ -114,13 +102,41 @@ class Vision:
             x, y, cw, ch, _ = item
             if all(abs(x - other[0]) > 4 or abs(y - other[1]) > 4 for other in unique):
                 unique.append(item)
+        return unique
+
+    @staticmethod
+    def timestamp_origins(mask, scale):
+        # Join HH:MM:SS glyphs without joining the duration on the line above.
+        radius = max(1, round(2 * scale))
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (2 * radius + 1, 1))
+        lines = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+        contours, _ = cv2.findContours(lines, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for contour in contours:
+            x, y, w, h = cv2.boundingRect(contour)
+            if (x >= 40 * scale and 43 * scale <= w <= 51 * scale
+                    and 8 * scale <= h <= 11 * scale and y >= 95 * scale):
+                yield x - round(scale), y - round(95 * scale)
+
+    def read(self, image, dpi, at_bottom=False):
+        self.cache_hits = 0
+        scale = dpi / 96
+        h, w = image.shape[:2]
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        mask = cv2.inRange(gray, 99, 255)
+        origins = dict.fromkeys(self.timestamp_origins(mask, scale))
+        # Attach click targets separately. Keep unmatched controls as a fallback
+        # so an unreadable timestamp on a selectable card cannot silently vanish.
+        for x, y, cw, ch, checked in self.checkboxes(image, mask, scale):
+            pos = (max(0, x + cw - round(157 * scale)), max(0, y - round(4 * scale)))
+            origin = next((p for p in origins if abs(p[0]-pos[0]) <= 4*scale
+                           and abs(p[1]-pos[1]) <= 4*scale), pos)
+            origins[origin] = (x + cw//2, y + ch//2, checked)
         cards = []
         uncertain = []
-        for x, y, cw, ch, checked in sorted(unique, key=lambda item: (round(item[1] / 6), item[0])):
-            # infer the thumbnail from its trailing checkbox and its aspect ratio
-            right = min(w, x + cw + round(4 * scale))
-            left = max(0, right - round(161 * scale))
-            top = max(0, y - round(4 * scale))
+        for left, top in sorted(origins, key=lambda p: (round(p[1] / 6), p[0])):
+            control = origins[left, top]
+            x, y, checked = control or (-1, -1, False)
+            right = min(w, left + round(161 * scale))
             label_y = top + round(91 * scale)
             if label_y + round((13 if at_bottom else 19) * scale) > h:
                 continue  # partially visible row, picked up by the overlap
@@ -129,11 +145,11 @@ class Vision:
             box = (left, top, right, label_y + round(18 * scale))
             stamp, length = self.read_label(patch, scale)
             if not stamp or not length:
-                if checked is not None:
+                if control is not None:
                     uncertain.append(box)
                 continue
-            cards.append(Card(x + cw//2, y + ch//2, bool(checked), stamp, length, box,
-                              selectable=checked is not None))
+            cards.append(Card(x, y, checked, stamp, length, box,
+                              selectable=control is not None))
         return cards, uncertain
 
 
@@ -143,8 +159,11 @@ def annotate(image, cards, uncertain, path):
         x, y, right, bottom = card.box
         color = (0, 210, 0) if card.checked else (255, 170, 0)
         cv2.rectangle(image, (x, y), (right, bottom), color, 2)
-        cv2.circle(image, (card.x, card.y), 7, color, 2)
-        cv2.putText(image, f"{card.stamp} {card.duration}s {'on' if card.checked else 'off'}",
+        state = "anchor"
+        if card.selectable:
+            cv2.circle(image, (card.x, card.y), 7, color, 2)
+            state = "on" if card.checked else "off"
+        cv2.putText(image, f"{card.stamp} {card.duration}s {state}",
                     (x + 3, y + 22), cv2.FONT_HERSHEY_SIMPLEX, 0.43, color, 1)
     for x, y, right, bottom in uncertain:
         cv2.rectangle(image, (x, y), (right, bottom), (0, 0, 255), 2)

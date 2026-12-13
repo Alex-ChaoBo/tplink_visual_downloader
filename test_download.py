@@ -79,7 +79,7 @@ class DownloadTests(unittest.TestCase):
         args = SimpleNamespace(camera="camera", limit=2, command="run", dry_run=False,
                                date=day, start_date=None, end_date=None)
 
-        def scan(*_args, excluded=(), resume_after=()):
+        def scan(*_args, excluded=(), resume_after=(), wait_for_anchors=False):
             events.append("scan")
             self.assertEqual(list(resume_after), [first] if excluded else [])
             return ([second] if first in excluded else [first]), 1
@@ -117,6 +117,39 @@ class DownloadTests(unittest.TestCase):
                 run(args, config, ledger, client)
                 self.assertEqual(client.submit.call_count, 2)
                 self.assertEqual(ledger.inflight(day, "camera")[2], ((1, 1, 47), clips[2:]))
+
+    def test_rolling_batch_preserves_resume_position_when_refill_no_longer_fits(self):
+        day = date(2026, 12, 7)
+        clips = [Clip.from_screen(day, "camera", f"15:00:{i:02}", 3) for i in range(4)]
+        client = Mock()
+        client.cameras.return_value = ["camera"]
+        client.selected.return_value = 2
+        client.counters.side_effect = [(0, 0, 47), (0, 0, 47), (0, 2, 49), (0, 2, 49)]
+        args = SimpleNamespace(camera="camera", limit=4, command="run", dry_run=False,
+                               date=day, start_date=None, end_date=None)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            config = dict(download_root=root, timeout_seconds=5, retry_limit=3, refill_size=2)
+            with Ledger(root / "state.db") as ledger, patch(
+                "main.collect", side_effect=[(clips[:2], 2), (clips[2:], 2), ([], 2)]
+            ) as scan, patch("main.settle_queue", return_value=0):
+                run(args, config, ledger, client)
+                self.assertEqual(scan.call_args.kwargs["resume_after"], clips[:2])
+                client.clear_selection.assert_called_once_with(2, backward=True)
+
+    def test_preselection_without_visible_previous_cards_does_not_reopen(self):
+        from main import ResumePositionUnavailable
+        day = date(2026, 12, 7)
+        anchor = Clip.from_screen(day, "camera", "13:12:53", 3)
+        client = Mock()
+        client.observe.return_value = (
+            None, [SimpleNamespace(stamp="13:15:00", duration=3)], 54
+        )
+        with self.assertRaises(ResumePositionUnavailable):
+            collect(client, None, None, day, "camera", 30, 3, False, False,
+                    resume_after=[anchor], wait_for_anchors=True)
+        client.open_day.assert_not_called()
+        client.retreat.assert_not_called()
 
     def test_queue_popup_with_possible_partial_submission_keeps_batch(self):
         day = date(2026, 12, 9)

@@ -238,7 +238,7 @@ class Client:
                 self.observe(strict=False)
                 raise RuntimeError("Could not confirm the start of the cloud recording list.")
 
-    def clear_selection(self, remaining):
+    def clear_selection(self, remaining, *, backward=False):
         previous_position = None
         while remaining:
             rect, cards, position = self.observe(strict=True)
@@ -248,10 +248,14 @@ class Client:
                     self.toggle_card(rect, card, remaining, checked=False)
             if not remaining:
                 return
-            if position is None or position in (-1, 100) or position == previous_position:
+            boundary = 0 if backward else 100
+            if position is None or position in (-1, boundary) or position == previous_position:
                 raise RuntimeError("Cannot safely clear all previous selections.")
             previous_position = position
-            self.advance(rect)
+            if backward:
+                self.retreat(rect)
+            else:
+                self.advance(rect)
 
     def wait_control(self, name, seconds):
         deadline = time.monotonic() + seconds
@@ -393,10 +397,16 @@ class Client:
         return sum(b > 145 and b - r > 75 for b, r in zip(blue, red)) >= 9
 
     def advance(self, rect):
+        self.scroll_grid(rect, -40)
+
+    def retreat(self, rect):
+        self.scroll_grid(rect, 40)
+
+    def scroll_grid(self, rect, distance):
         mouse.move(coords=(rect.mid_point().x, rect.mid_point().y))
         # Qt maps a full wheel notch to several rows. A third of a notch
         # leaves enough overlap even when an hour group ends mid-screen.
-        win32api.mouse_event(win32con.MOUSEEVENTF_WHEEL, 0, 0, -40, 0)
+        win32api.mouse_event(win32con.MOUSEEVENTF_WHEEL, 0, 0, distance, 0)
         logo = self.control("labelLogo").rectangle().mid_point()
         mouse.move(coords=(logo.x, logo.y))
         time.sleep(0.35)
