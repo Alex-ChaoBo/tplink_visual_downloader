@@ -1,5 +1,5 @@
 import hashlib
-import re
+from exports import Index, normalized, parse, retry_io, scan
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -41,17 +41,10 @@ def batches(items, limit):
 
 
 def export_times(path: Path, clip: Clip):
-    camera = re.sub(r'[<>:"/\\|?*]', "_", clip.camera)
-    match = re.fullmatch(
-        rf"{re.escape(camera)}_(\d{{14}})-(\d{{14}})(?:_\d+)?\.mp4",
-        path.name, re.IGNORECASE,
-    )
-    if not match or match[1][:8] != clip.start.strftime("%Y%m%d"):
-        return None
-    try:
-        return tuple(datetime.strptime(value, "%Y%m%d%H%M%S") for value in match.groups())
-    except ValueError:
-        return None
+    info = parse(path)
+    if info and info[0] == normalized(clip.camera) and info[1].date() == clip.start.date():
+        return info[1:]
+    return None
 
 
 def export_matches(path: Path, clip: Clip):
@@ -60,26 +53,20 @@ def export_matches(path: Path, clip: Clip):
 
 
 def export_candidates(clip, candidates):
-    exact, nearby = [], []
-    for path in candidates:
-        times = export_times(path, clip)
-        if times:
-            delta = abs((times[0] - clip.start).total_seconds())
-            if delta == 0:
-                exact.append(path)
-            elif delta <= 2:
-                nearby.append(path)
-    return exact or nearby
+    return (candidates if isinstance(candidates, Index) else Index(candidates)).matches(clip)
 
 
 def exports_for_day(root, day):
-    # TP-LINK may place historical footage in the download day's folder.
-    return list(root.rglob(f"*_{day:%Y%m%d}??????-*.mp4"))
+    return list(retry_io(lambda: scan(root, day)))
 
 
 class Ledger:
     def __init__(self, path):
         path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = path
+        self.retry_limit = 3
+        self.monitor = None
+        self.progress = None
         self.connection = sqlite3.connect(path)
         self.connection.executescript("""
             CREATE TABLE IF NOT EXISTS recordings (
@@ -91,6 +78,11 @@ class Ledger:
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP,
                 updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY(date, camera_id, start_time, end_time)
+            );
+            CREATE INDEX IF NOT EXISTS recording_path ON recordings(local_path,verification_status);
+            CREATE TABLE IF NOT EXISTS checkpoints (
+                date TEXT, camera TEXT, scroll REAL, anchors TEXT, cloud_total INTEGER,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(date,camera)
             );
             CREATE TABLE IF NOT EXISTS batches (
                 batch_id INTEGER PRIMARY KEY, date TEXT, camera_id TEXT,
@@ -138,6 +130,11 @@ class Ledger:
             "SELECT retry_count FROM recordings WHERE (date,camera_id,start_time,end_time)=(?,?,?,?)",
             clip.key).fetchone()
         return row[0] if row else 0
+
+    def failed(self, clip):
+        return self.connection.execute(
+            """SELECT 1 FROM recordings WHERE (date,camera_id,start_time,end_time)=(?,?,?,?)
+            AND download_status='failed'""", clip.key).fetchone() is not None
 
     def done(self, clip):
         return self.connection.execute(
@@ -196,16 +193,16 @@ class Ledger:
                 completed_at=CURRENT_TIMESTAMP WHERE batch_id=?""",
                 (successful, len(missing), status, batch))
 
-    def confirmation(self, clip):
+    def confirmation(self, clip, reason="Ambiguous export match"):
         with self.connection:
-            self._write_confirmation(clip)
+            self._write_confirmation(clip, reason)
 
-    def _write_confirmation(self, clip):
+    def _write_confirmation(self, clip, reason="Ambiguous export match"):
         self.register(clip)
         self.connection.execute(
             """UPDATE recordings SET download_status='review', verification_status='review',
-            error_message='Ambiguous export match', updated_at=CURRENT_TIMESTAMP
-            WHERE (date,camera_id,start_time,end_time)=(?,?,?,?)""", clip.key)
+            error_message=?, updated_at=CURRENT_TIMESTAMP
+            WHERE (date,camera_id,start_time,end_time)=(?,?,?,?)""", (reason, *clip.key))
 
     def reject(self, batch, clips):
         with self.connection:
@@ -222,12 +219,15 @@ class Ledger:
             return self._reconcile(root, clip, candidates, stable)
 
     def reconcile_batch(self, root, clips, stable_files):
+        index = stable_files if isinstance(stable_files, Index) else Index(stable_files)
         with self.connection:
-            return [clip for clip in clips if not self._reconcile(root, clip, stable_files, True)]
+            for clip in clips:
+                self.register(clip)
+            return [clip for clip in clips if not self._reconcile(root, clip, index, True)]
 
     def _reconcile(self, root, clip, candidates, stable):
-        matches = self.match_exports(root, clip, candidates)
-        if len(matches) > 1:
+        matches, ambiguous = self.resolve(root, clip, candidates)
+        if ambiguous:
             self._write_confirmation(clip)
             return False
         recorded = self.connection.execute(
@@ -236,18 +236,18 @@ class Ledger:
             clip.key).fetchone()
         for path in matches:
             relative = str(path.relative_to(root))
-            try:
-                size = path.stat().st_size
-                if not size:
-                    continue
-                if recorded == (relative, size):
-                    return True
-                if not stable:
-                    time.sleep(0.25)
-                    if path.stat().st_size != size:
-                        continue
-            except OSError:
+            size = retry_io(lambda: path.stat().st_size)
+            if not size:
                 continue
+            if recorded == (relative, size):
+                return True
+            sampled = isinstance(candidates, Index) and candidates.stable.get(path) == size
+            if stable and isinstance(candidates, Index) and candidates.sizes[path] not in (None, size):
+                continue
+            if not stable and not sampled:
+                time.sleep(0.25)
+                if retry_io(lambda: path.stat().st_size) != size:
+                    continue
             self._write_success(clip, relative, size)
             return True
         if recorded:
@@ -256,11 +256,32 @@ class Ledger:
                 WHERE (date,camera_id,start_time,end_time)=(?,?,?,?)""", clip.key)
         return False
 
-    def match_exports(self, root, clip, candidates):
+    def resolve(self, root, clip, candidates):
+        # Reserve exact matches for their real owner before any fuzzy assignment.
+        # A file must be unique in both directions, including across batches.
         matches = export_candidates(clip, candidates)
-        if not matches:
-            return []
-        claimed = {row[0] for row in self.connection.execute(
-            """SELECT local_path FROM recordings WHERE date=? AND camera_id=?
-            AND verification_status='passed' AND (start_time,end_time)<>(?,?)""", clip.key)}
-        return [path for path in matches if str(path.relative_to(root)) not in claimed]
+        valid = []
+        conflict = False
+        for path in matches:
+            start = export_times(path, clip)[0]
+            lower, upper = (start + timedelta(seconds=i) for i in (-2, 2))
+            neighbors = self.connection.execute(
+                """SELECT start_time,end_time FROM recordings WHERE date=? AND camera_id=?
+                   AND start_time BETWEEN ? AND ? AND (start_time,end_time)<>(?,?)""",
+                (*clip.key[:2], lower.isoformat(), upper.isoformat(), *clip.key[2:])).fetchall()
+            exact_owner = any(t == start.isoformat() for t, _ in neighbors)
+            if start != clip.start and exact_owner:
+                continue
+            if exact_owner or (neighbors and start != clip.start):
+                conflict = True
+            owner = self.connection.execute(
+                """SELECT 1 FROM recordings WHERE local_path=? AND verification_status='passed'
+                   AND (date,camera_id,start_time,end_time)<>(?,?,?,?) LIMIT 1""",
+                (str(path.relative_to(root)), *clip.key)).fetchone()
+            if owner:
+                conflict = True
+            valid.append(path)
+        return valid, conflict or len(valid) > 1
+
+    def match_exports(self, root, clip, candidates):
+        return self.resolve(root, clip, candidates)[0]

@@ -1,0 +1,336 @@
+import json
+import tempfile
+import unittest
+from datetime import date
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from download import Clip, Ledger, export_times
+from exports import Index, Monitor, retry_io, scan
+from main import run, read_grid, settle_queue
+from progress import Progress
+
+
+DAY = date(2026, 12, 11)
+
+
+def clip_at(second, camera="cam"):
+    return Clip.from_screen(DAY, camera, f"10:00:{second:02d}", 15)
+
+
+def export(root, clip, suffix=""):
+    path = root / f"{clip.camera}_{clip.start:%Y%m%d%H%M%S}-{clip.end:%Y%m%d%H%M%S}_0{suffix}.mp4"
+    path.write_bytes(b"fake video")
+    return path
+
+
+class Replay:
+    def __init__(self, root):
+        self.root = root
+        self.clicks = []
+        self.success = 0
+        self.submissions = []
+        self.seeks = []
+        self.bad = set()
+        self.opened = []
+
+    def cameras(self):
+        return ["cam", "other"]
+
+    def open_day(self, day, camera):
+        self.opened.append(camera)
+        self.camera = camera
+        self.rewind()
+        self.clicks.clear()
+        return True
+
+    def cloud_total(self):
+        return 51
+
+    def observe(self, strict):
+        if self.camera in self.bad:
+            raise RuntimeError("Recognition uncertain: 0 recognized, 7 unreadable.")
+        times = (range(30), range(22, 51))[self.page]
+        cards = [SimpleNamespace(stamp=f"10:00:{i:02d}", duration=15,
+                                 checked=i in self.clicks) for i in times]
+        return None, cards, self.page*100
+
+    def advance(self, rect):
+        self.page = 1
+
+    def rewind(self):
+        self.page = 0
+
+    def seek(self, position):
+        self.seeks.append(position)
+        self.page = 1
+        return True
+
+    def select(self, rect, card, count):
+        self.clicks.append(int(card.stamp[-2:]))
+
+    def selected(self):
+        return len(self.clicks)
+
+    def submit(self, count):
+        assert count == len(self.clicks) == len(set(self.clicks))
+        self.submissions.append(count)
+        for i in self.clicks:
+            export(self.root, clip_at(i, self.camera))
+        self.success += count
+        self.clicks.clear()
+
+    def counters(self):
+        return 0, self.success, 0
+
+
+class Stability(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.db = self.root / "state.sqlite3"
+        self.config = dict(download_root=self.root, retry_limit=3, timeout_seconds=5)
+        self.args = SimpleNamespace(dry_run=False, command="run", limit=None, date=DAY,
+                                    camera="cam", start_date=None, end_date=None)
+
+    def reports(self):
+        return [json.loads(line) for p in sorted((self.root / "reports").glob("*.jsonl"))
+                for line in p.read_text(encoding="utf-8").splitlines()]
+
+    def test_exact_match_wins_in_both_orders(self):
+        early, later = clip_at(10), clip_at(12)
+        path = export(self.root, later)
+        for order in ([early, later], [later, early]):
+            with Ledger(self.root / f"{order[0].start.second}.db") as ledger:
+                self.assertEqual(ledger.reconcile_batch(self.root, order, [path]), [early])
+                self.assertTrue(ledger.done(later))
+                self.assertFalse(ledger.done(early))
+
+    def test_fuzzy_match_must_be_unique_in_both_directions(self):
+        early, later = clip_at(10), clip_at(12)
+        path = export(self.root, clip_at(11))
+        with Ledger(self.db) as ledger:
+            self.assertEqual(ledger.reconcile_batch(self.root, [early, later], [path]), [early, later])
+            self.assertEqual(ledger.connection.execute(
+                "SELECT count(*) FROM recordings WHERE verification_status='review'").fetchone()[0], 2)
+
+    def test_duplicate_export_is_review_not_a_new_download(self):
+        clip = clip_at(5)
+        paths = [export(self.root, clip, suffix) for suffix in ("", "(1)")]
+        self.assertEqual(export_times(paths[1], clip), (clip.start, clip.end))
+        with Ledger(self.db) as ledger:
+            self.assertEqual(ledger.reconcile_batch(self.root, [clip], paths), [clip])
+            self.assertFalse(ledger.done(clip))
+
+    def test_retry_io_does_not_treat_offline_folder_as_empty(self):
+        with self.assertRaises(OSError):
+            scan(self.root / "offline", DAY)
+        with patch("exports.time.sleep") as sleep:
+            action = Mock(side_effect=[OSError("unreachable"), OSError("busy"), 4])
+            self.assertEqual(retry_io(action), 4)
+            self.assertEqual(sleep.call_count, 2)
+            with self.assertRaisesRegex(OSError, "no new submission"):
+                retry_io(Mock(side_effect=OSError()), timeout=0)
+
+    def test_background_check_never_commits_live_download(self):
+        clip = clip_at(8)
+        with Ledger(self.db) as ledger, Monitor(self.root, DAY) as monitor:
+            batch = ledger.start([clip], (0, 0, 0))
+            monitor.track(batch, [clip])
+            path = export(self.root, clip)
+            monitor.refresh()
+            monitor._check_files()
+            self.assertEqual(monitor.ready[batch], set())
+            monitor.sample_time -= 1
+            monitor.refresh()
+            monitor._check_files()
+            self.assertEqual(monitor.ready[batch], {path})
+            self.assertFalse(ledger.done(clip))
+            path.write_bytes(b"new size")
+            monitor.refresh()
+            monitor._check_files()
+            self.assertEqual(monitor.ready[batch], set())
+
+    def test_partial_screen_recovery_does_not_click(self):
+        client = Mock()
+        frame = ("rect", ["visible"], 33)
+        client.observe.side_effect = [RuntimeError("Recognition uncertain: 7"), frame]
+        self.assertEqual(read_grid(client, "rect", {"previous"}), frame)
+        client.scroll_grid.assert_called_once_with("rect", 15)
+        client.select.assert_not_called()
+
+    @patch("main.time.sleep")
+    def test_rolling_queue_50_plus_1_and_audit(self, _):
+        client = Replay(self.root)
+        with Ledger(self.db) as ledger:
+            run(self.args, self.config, ledger, client)
+            self.assertFalse(ledger.inflight(DAY, "cam"))
+        self.assertEqual(client.submissions, [50, 1])
+        report, = self.reports()
+        self.assertTrue(report["complete"])
+        self.assertEqual((report["cloud_total"], report["verified"], report["missing"]), (51, 51, 0))
+
+    @patch("main.time.sleep")
+    def test_restart_seeks_and_submits_only_the_last_clip(self, _):
+        client = Replay(self.root)
+        self.config["refill_size"] = 0
+        self.args.limit = 50
+        with Ledger(self.db) as ledger:
+            run(self.args, self.config, ledger, client)
+        self.args.limit = None
+        with Ledger(self.db) as ledger:
+            run(self.args, self.config, ledger, client)
+        self.assertEqual(client.seeks, [100])
+        self.assertEqual(client.submissions, [50, 1])
+        partial, complete = self.reports()
+        self.assertFalse(partial["complete"])
+        self.assertTrue(complete["complete"] and complete["resumed"])
+
+    def test_missing_file_or_changed_total_disables_seek(self):
+        clip = clip_at(12)
+        path = export(self.root, clip)
+        with Ledger(self.db) as ledger, Monitor(self.root, DAY) as ledger.monitor:
+            progress = Progress(ledger, DAY, "cam", self.root / "audit.jsonl")
+            progress.total, progress.seen, progress.scroll = 51, {clip}, 65
+            progress.save(clip)
+            ledger.success(clip, path.name, path.stat().st_size)
+            self.assertIsNotNone(progress.checkpoint(ledger.monitor.current()))
+            self.assertIsNone(progress.checkpoint(Index([])))
+            progress.total += 1
+            self.assertIsNone(progress.checkpoint(ledger.monitor.current()))
+
+    @patch("main.time.sleep")
+    def test_bad_camera_does_not_prevent_next_camera_or_return_success(self, _):
+        client = Replay(self.root)
+        client.bad.add("cam")
+        self.args.camera = "cam,other"
+        with Ledger(self.db) as ledger, self.assertRaisesRegex(RuntimeError, "Incomplete camera"):
+            run(self.args, self.config, ledger, client)
+        self.assertEqual(client.opened, ["cam"]*3 + ["other"])
+        first, second = self.reports()
+        self.assertEqual((first["complete"], second["complete"]), (False, True))
+        self.assertEqual(first["unscanned"], 51)
+
+    def test_unknown_cloud_total_is_not_complete(self):
+        with Ledger(self.db) as ledger:
+            progress = Progress(ledger, DAY, "cam", self.root / "audit.jsonl")
+            progress.bottom = True
+            self.assertFalse(progress.summarize()["complete"])
+
+    def test_template_requires_two_distinct_examples_and_rejects_conflict(self):
+        from vision import Vision
+        vision = Vision.__new__(Vision)
+        vision.templates = {}
+        keys = tuple("123456")
+        vision.learn(keys, "12:34:56")
+        self.assertEqual(vision.template_time(keys), "")
+        vision.learn(tuple("123455"), "12:34:55")
+        vision.learn(tuple("123456"), "12:34:56")
+        self.assertEqual(vision.template_time(keys), "")
+        vision.learn(tuple("123446"), "12:34:46")
+        self.assertEqual(vision.template_time(keys), "12:34:56")
+        vision.learn(keys, "12:34:55")
+        self.assertEqual(vision.template_time(keys), "")
+
+
+    def test_retry_only_when_all_failed_items_are_owned(self):
+        from client import Client
+        client = Client.__new__(Client)
+        client.control = Mock()
+        client.control.return_value.window_text.return_value = "active(0)"
+        client.wait_control = Mock()
+        client.wait_control.return_value.window_text.return_value = "failed(1)"
+        client.close_center = Mock()
+        client.failed_names = Mock(return_value=["other_20261211100010-202612..."])
+        record = Mock()
+        with patch("client.time.sleep"):
+            self.assertFalse(client.retry_owned([clip_at(10)], record))
+            record.assert_not_called()
+            client.control.return_value.click_input.assert_not_called()
+            client.failed_names.return_value = ["cam_20261211100010-202612..."]
+            self.assertTrue(client.retry_owned([clip_at(10)], record))
+            record.assert_called_once()
+            client.control.return_value.click_input.assert_called_once()
+
+    @patch("main.time.sleep")
+    def test_network_failure_retries_twice_and_returns_failure_even_with_limit(self, _):
+        class Failing(Replay):
+            retries = 0
+            failed = 0
+
+            def counters(self):
+                return (0, 0, self.failed)
+
+            def submit(self, count):
+                self.failed = count
+                self.clicks.clear()
+
+            def retry_owned(self, clips, record):
+                record()
+                self.retries += 1
+                return True
+
+        client = Failing(self.root)
+        self.args.limit = 1
+        with Ledger(self.db) as ledger:
+            with self.assertRaisesRegex(RuntimeError, "Incomplete camera"):
+                run(self.args, self.config, ledger, client)
+            self.assertEqual(client.retries, 2)
+            self.assertEqual(ledger.attempts(clip_at(0)), 3)
+            self.assertFalse(ledger.done(clip_at(0)))
+        self.assertEqual(self.reports()[0]["failed"], 1)
+
+    @patch("main.time.sleep")
+    def test_single_click_dismissal_never_toggles_download_button_twice(self, _):
+        from client import Client
+        client = Client.__new__(Client)
+        button, label = Mock(), Mock()
+        label.rectangle.return_value.width.return_value = 90
+        label.rectangle.return_value.mid_point.return_value = SimpleNamespace(x=60, y=90)
+        client.window = Mock()
+        client.window.rectangle.return_value = SimpleNamespace(left=0, top=0, right=400, bottom=400)
+        popup = iter([None, Mock(), None])
+        def control(name, **kwargs):
+            if name == "btnDownloading":
+                return next(popup)
+            return {"btnDownload": button, "labelTime": label}[name]
+        client.control = control
+        client.wait_control = Mock()
+        client.wait_control.return_value.window_text.side_effect = ["active(0)", "success(100)", "fail(1)"]
+        with patch("client.mouse.click") as click:
+            self.assertEqual(client.read_counters(), (0, 100, 1))
+            click.assert_called_once_with(coords=(60, 90))
+        button.click_input.assert_called_once()
+
+    @patch("main.time.sleep")
+    def test_occupied_failures_do_not_get_a_second_queue_slot(self, _):
+        client = Replay(self.root)
+        client.counters = lambda: (0, client.success, 2)
+        self.args.limit = 1
+        with Ledger(self.db) as ledger:
+            first = clip_at(0)
+            batch = ledger.start([first], (0, 0, 1))
+            ledger.finish(batch, [first], 0, "partial")
+            with self.assertRaisesRegex(RuntimeError, "Incomplete camera"):
+                run(self.args, self.config, ledger, client)
+            self.assertEqual(ledger.attempts(first), 1)
+            self.assertTrue(ledger.done(clip_at(1)))
+        self.assertEqual(client.submissions, [1])
+
+    def test_empty_queue_waits_for_late_file(self):
+        clip = clip_at(9)
+        client = Replay(self.root)
+        with Ledger(self.db) as ledger:
+            batch = ledger.start([clip], (0, 0, 0))
+            calls = []
+            def delayed_write(_):
+                calls.append(1)
+                if len(calls) == 2:
+                    export(self.root, clip)
+            with patch("main.time.sleep", side_effect=delayed_write):
+                self.assertEqual(settle_queue(client, ledger, self.root,
+                    {batch: ((0, 0, 0), [clip])}, 5), 0)
+            self.assertTrue(ledger.done(clip))
+            self.assertEqual(ledger.attempts(clip), 1)

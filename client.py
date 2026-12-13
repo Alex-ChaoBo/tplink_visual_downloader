@@ -34,7 +34,7 @@ class Client:
             raise RuntimeError(f"Open one signed-in TP-LINK client at {executable} on this desktop.")
         self.window = windows[0]
         self.dpi = ctypes.windll.user32.GetDpiForWindow(self.window.handle)
-        self.vision = Vision()
+        self.vision = Vision(debug / 'ocr-v2.sqlite3')
         self.ids = {
             name: f"SurveillanceSystem.VideoDownloadWidget.mainWidget.widget.{name}"
             for name in COUNTER_IDS
@@ -239,6 +239,49 @@ class Client:
                 self.observe(strict=False)
                 raise RuntimeError("Could not confirm the start of the cloud recording list.")
 
+    def seek(self, percent):
+        rect, image, scroll = self.frame()
+        thumb = self.scroll_thumb(image)
+        if thumb is None or scroll is None or scroll < 0 or not 0 < percent <= 100:
+            return False
+        x = rect.right - max(4, round(5 * self.dpi / 96))
+        y = rect.top + int(thumb[0]) + len(thumb) // 2
+        target = rect.top + round((len(image) - len(thumb)) * percent / 100) + len(thumb) // 2
+        mouse.press(coords=(x, y))
+        try:
+            mouse.move(coords=(x, target))
+            time.sleep(0.25)
+        finally:
+            mouse.release(coords=(x, target))
+        self.park_pointer()
+        time.sleep(0.5)
+        return True
+
+    def park_pointer(self):
+        point = self.control("labelLogo").rectangle().mid_point()
+        mouse.move(coords=(point.x, point.y))
+
+    def cloud_total(self):
+        # Read the independent client count only on an idle, clean edit page.
+        toggle = self.control("btnSelectAllRecord", optional=True)
+        if not toggle or not toggle.is_enabled() or self.selected():
+            return None
+        toggle.click_input()
+        try:
+            deadline = time.monotonic() + 5
+            last = 0
+            while time.monotonic() < deadline:
+                time.sleep(0.35)
+                count = self.selected()
+                if count and count == last:
+                    return count
+                last = count
+            return None
+        finally:
+            if self.selected():
+                toggle.click_input()
+            self.wait_selected(0)
+
     def clear_selection(self, remaining, *, backward=False):
         previous_position = None
         while remaining:
@@ -314,7 +357,7 @@ class Client:
                   if len(group) >= 8]
         return groups[0] if len(groups) == 1 else None
 
-    def observe(self, strict=False, *, retries=1):
+    def observe(self, strict=False, *, retries=2):
         logging.info("Capturing the cloud recording grid")
         rect, image, scroll = self.frame()
         if not image.any():
@@ -329,8 +372,9 @@ class Client:
                      image.shape[1], image.shape[0], self.dpi, scroll)
         cards, uncertain = self.vision.read(image, self.dpi, at_bottom=scroll in (-1, 100),
                                             scrolled=scroll is not None and scroll > 0)
-        logging.info("OCR finished in %.1fs: %d recognized (%d reused), %d unreadable",
-                     time.monotonic() - start, len(cards), self.vision.cache_hits, len(uncertain))
+        logging.info("OCR finished in %.1fs: %d recognized (%d reused, %d template times), %d unreadable",
+                     time.monotonic() - start, len(cards), self.vision.cache_hits,
+                     self.vision.template_hits, len(uncertain))
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         if not strict or uncertain or not cards:
             path = self.debug / "screenshots" / f"{stamp}.png"
@@ -339,7 +383,8 @@ class Client:
         if strict and (uncertain or not cards):
             if retries:
                 logging.warning("Uncertain grid, recapturing before any further clicks")
-                time.sleep(0.6)
+                self.park_pointer()
+                time.sleep(0.65 if retries > 1 else 1.3)
                 return self.observe(strict=True, retries=retries - 1)
             raise RuntimeError(f"Recognition uncertain: {len(cards)} recognized, {len(uncertain)} unreadable.")
         return rect, cards, scroll
@@ -493,14 +538,89 @@ class Client:
                 result.append(int(match[1]))
         finally:
             if self.control("btnDownloading", optional=True) is not None:
-                button.click_input()
-                deadline = time.monotonic() + 3
-                time.sleep(0.2)
-                while self.control("btnDownloading", optional=True) is not None:
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError("Download center remained open after dismissal.")
-                    time.sleep(0.15)
+                self.close_center()
         return tuple(result)
+
+    def close_center(self):
+        self.dismiss_center()
+        deadline = time.monotonic() + 3
+        time.sleep(0.2)
+        while self.control("btnDownloading", optional=True) is not None:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Download center remained open after dismissal.")
+            time.sleep(0.15)
+
+    def dismiss_center(self):
+        # Re-clicking btnDownload can reopen the Qt popup. Stay off the title bar.
+        label = self.control("labelTime", optional=True)
+        if label and label.rectangle().width() > 0:
+            point = label.rectangle().mid_point()
+            x, y = point.x, point.y
+        else:
+            bar = self.control("controlMenuWidget")
+            rect = bar.rectangle()
+            x, y = rect.mid_point().x, rect.mid_point().y
+            if any(r.left <= x < r.right and r.top <= y < r.bottom
+                   for child in bar.descendants() if child.is_visible()
+                   and child.element_info.control_type in ("Button", "CheckBox", "Slider", "ComboBox", "Edit")
+                   for r in [child.rectangle()]):
+                raise RuntimeError("Cannot confirm a clear playback toolbar area.")
+        win = self.window.rectangle()
+        if not (win.left < x < win.right and win.top < y < win.bottom):
+            raise RuntimeError("Playback toolbar is outside the client.")
+        logging.info("Dismissing download center with one click on playback toolbar")
+        mouse.click(coords=(x, y))
+
+    def failed_names(self, count):
+        tree = self.control("failedTreeView")
+        rows = [r for r in tree.children() if r.element_info.control_type == "TreeItem"]
+        if len(rows) != count:
+            return []
+        area = tree.rectangle()
+        crops = []
+        for row in rows:
+            rect = row.rectangle()
+            if not row.is_visible() or rect.top < area.top or rect.bottom > area.bottom:
+                return []
+            # The failure list draws the filename inside the item. Exclude
+            # the thumbnail, progress line, retry and remove icons.
+            width, height = rect.width(), rect.height()
+            region = (rect.left + round(width*.195), rect.top + round(height*.14),
+                      rect.left + round(width*.815), rect.top + round(height*.44))
+            crop = cv2.cvtColor(np.array(ImageGrab.grab(region, all_screens=True)), cv2.COLOR_RGB2BGR)
+            crops.append(cv2.resize(crop, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC))
+        results, _ = self.vision.ocr.text_rec(crops)
+        return [text.strip() for text, score in results if score >= 0.95]
+
+    def retry_owned(self, clips, record_attempt):
+        # "Retry all" is safe only if every failed row belongs to this exact set.
+        from exports import normalized
+        expected = {f"{normalized(c.camera)}_{c.start:%Y%m%d%H%M%S}-" for c in clips}
+        if not expected or len(expected) != len(clips):
+            return False
+        if self.control("btnDownloading", optional=True) is None:
+            self.control("btnDownload").click_input()
+        try:
+            fail = self.wait_control("btnDownloadFail", 5)
+            fail.click_input()
+            time.sleep(0.4)
+            names = self.failed_names(len(clips))
+            if len(names) != len(expected) or not all(
+                    sum(name.casefold().startswith(prefix) for name in names) == 1 for prefix in expected):
+                logging.warning("Cannot prove ownership of every failed row; leaving retry button untouched")
+                return False
+            button = self.control("btnStartAllFailed")
+            if (not button.is_enabled() or f"({len(clips)})" not in fail.window_text()
+                    or "(0)" not in self.control("btnDownloading").window_text()):
+                return False
+            record_attempt()
+            button.click_input()
+            logging.warning("Retried %d confirmed failure(s) in place", len(clips))
+            time.sleep(1)
+            return True
+        finally:
+            if self.control("btnDownloading", optional=True) is not None:
+                self.close_center()
 
     def submit(self, expected):
         if not 1 <= expected <= 50 or self.selected() != expected:

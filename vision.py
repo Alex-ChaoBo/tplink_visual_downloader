@@ -1,4 +1,7 @@
+import hashlib
 import re
+import sqlite3
+import logging
 from collections import OrderedDict
 from dataclasses import dataclass
 
@@ -21,9 +24,22 @@ class Card:
 
 
 class Vision:
-    def __init__(self):
+    def __init__(self, cache=None):
         self.ocr = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1)
         self.labels = OrderedDict()
+        self.templates = {}
+        self.durations = {}
+        self.template_hits = 0
+        self.cache = None
+        if cache:
+            try:
+                cache.parent.mkdir(exist_ok=True, parents=True)
+                self.cache = sqlite3.connect(cache, timeout=0.2)
+                self.cache.execute("CREATE TABLE IF NOT EXISTS labels "
+                                   "(digest BLOB PRIMARY KEY, stamp TEXT, duration INTEGER)")
+            except (OSError, sqlite3.Error) as exc:
+                logging.warning("OCR disk cache disabled: %s", exc)
+                self.cache = None
         self.cache_hits = 0
 
     @staticmethod
@@ -31,29 +47,89 @@ class Vision:
         match = re.fullmatch(r"\s*(?:(\d+)\s*分\s*)?(\d{1,4})\s*(?:秒|s)?\s*", text, re.I)
         return (int(match[1] or 0) * 60 + int(match[2])) if match else 0
 
+    @staticmethod
+    def glyphs(line, scale):
+        # TP-LINK's HH:MM:SS has six tabular digits. Only reuse identical
+        # binary glyphs, including their side bearings. Unknown layouts use OCR.
+        if line.shape[1] < round(48 * scale):
+            return ()
+        binary = cv2.inRange(cv2.cvtColor(line[:, :round(48*scale)], cv2.COLOR_BGR2GRAY), 99, 255)
+        rows = np.flatnonzero(np.count_nonzero(binary, axis=1) >= 4 * scale)
+        if not len(rows) or not 8 * scale <= rows[-1] - rows[0] + 1 <= 11 * scale:
+            return ()
+        binary = binary[rows[0]:rows[-1]+1]
+        pieces = [binary[:, round(x*scale):round((x+7)*scale)] for x in (0, 7, 17, 24, 34, 41)]
+        if any(np.count_nonzero(piece) < 6 * scale for piece in pieces):
+            return ()
+        return tuple((scale, piece.shape, piece.tobytes()) for piece in pieces)
+
+    def template_time(self, glyphs):
+        if not glyphs:
+            return ""
+        digits = []
+        for key in glyphs:
+            votes = self.templates.get(key, {})
+            if len(votes) != 1 or len(next(iter(votes.values()))) < 2:
+                return ""
+            digits.append(next(iter(votes)))
+        text = "{}{}:{}{}:{}{}".format(*digits)
+        return text if re.fullmatch(STAMP, text) else ""
+
+    def learn(self, glyphs, stamp):
+        for key, digit in zip(glyphs, stamp.replace(":", "")):
+            samples = self.templates.setdefault(key, {}).setdefault(digit, set())
+            if len(samples) < 2:
+                samples.add(stamp)
+
     def recognize_card(self, patch, scale, offset=0):
         # The two labels are on separate lines. Recognize them independently to
         # avoid the detector joining neighboring lines in low-contrast cards.
         split = round((17 + offset) * scale)
         duration = patch[:split, :round(62 * scale)]
         timestamp = patch[split:, :round(63 * scale)]
-        crops = [cv2.resize(line, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
-                 for line in (duration, timestamp) if line.size]
-        if len(crops) != 2:
+        if not duration.size or not timestamp.size:
             return "", 0
-        results, _ = self.ocr.text_rec(crops)
-        (length_text, length_score), (time_text, time_score) = results
-        stamp = re.match(STAMP + r"(?!\d)", time_text.strip())
-        if stamp and min(length_score, time_score) >= 0.72:
-            return stamp[0], self.duration(length_text)
-        return "", 0
+        glyphs = self.glyphs(timestamp, scale) if offset == 0 else ()
+        stamp = self.template_time(glyphs)
+        if stamp:
+            self.template_hits += 1
+        length_key = (scale, duration.shape, duration.tobytes())
+        length = self.durations.get(length_key)
+        lines = ([] if length else [duration]) + ([] if stamp else [timestamp])
+        if lines:
+            crops = [cv2.resize(line, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+                     for line in lines]
+            results, _ = self.ocr.text_rec(crops)
+            if not stamp:
+                text, score = results[-1]
+                match = re.match(STAMP + r"(?!\d)", text.strip())
+                if not match or score < 0.72:
+                    return "", 0
+                stamp = match[0]
+                if score >= 0.97:
+                    self.learn(glyphs, stamp)
+            if not length:
+                text, score = results[0]
+                length = self.duration(text) if score >= 0.72 else 0
+                if length and score >= 0.97 and len(self.durations) < 1024:
+                    self.durations[length_key] = length
+        return stamp, length
 
     def read_label(self, patch, scale):
-        key = (scale, patch.shape, patch.tobytes())
+        key = hashlib.sha256(str((scale, patch.shape)).encode() + patch.tobytes()).digest()
         if key in self.labels:
             self.labels.move_to_end(key)
             self.cache_hits += 1
             return self.labels[key]
+        if self.cache:
+            try:
+                row = self.cache.execute("SELECT stamp,duration FROM labels WHERE digest=?", (key,)).fetchone()
+                if row and re.fullmatch(STAMP, row[0]) and row[1] > 0:
+                    self.cache_hits += 1
+                    return row
+            except sqlite3.Error as exc:
+                logging.warning("OCR disk cache disabled: %s", exc)
+                self.cache = None
         stamp, length = self.recognize_card(patch, scale)
         if not stamp or not length:
             up = cv2.resize(patch, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
@@ -70,6 +146,13 @@ class Vision:
                     break
         if stamp and length:
             self.labels[key] = (stamp, length)
+            if self.cache:
+                try:
+                    self.cache.execute("INSERT OR REPLACE INTO labels VALUES (?,?,?)", (key, stamp, length))
+                except sqlite3.Error as exc:
+                    logging.warning("OCR disk cache disabled: %s", exc)
+                    self.cache.close()
+                    self.cache = None
             if len(self.labels) > 4096:
                 self.labels.popitem(last=False)
         return stamp, length
@@ -119,6 +202,7 @@ class Vision:
 
     def read(self, image, dpi, at_bottom=False, *, scrolled=False):
         self.cache_hits = 0
+        self.template_hits = 0
         scale = dpi / 96
         h, w = image.shape[:2]
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
@@ -155,6 +239,13 @@ class Vision:
                 continue
             cards.append(Card(x, y, checked, stamp, length, box,
                               selectable=control is not None))
+        if getattr(self, "cache", None):
+            try:
+                self.cache.commit()
+            except sqlite3.Error as exc:
+                logging.warning("OCR disk cache disabled: %s", exc)
+                self.cache.close()
+                self.cache = None
         return cards, uncertain
 
 
