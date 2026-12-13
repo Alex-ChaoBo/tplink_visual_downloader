@@ -72,7 +72,7 @@ class DownloadTests(unittest.TestCase):
                          for second in (10, 20)]
         client = Mock()
         client.cameras.return_value = ["camera"]
-        client.counters.side_effect = [(0, 25, 49)] * 5
+        client.counters.side_effect = [(0, 25, 49)] * 3
         client.selected.return_value = 1
         events = []
         client.submit.side_effect = lambda count: events.append("submit")
@@ -96,6 +96,27 @@ class DownloadTests(unittest.TestCase):
             ), patch("main.wait_for_batch", side_effect=wait):
                 run(args, config, ledger, client)
         self.assertEqual(events, ["scan", "submit", "scan", "wait", "submit", "wait"])
+        self.assertEqual(client.counters.call_count, 3)
+
+    def test_refill_waits_for_slots_including_failures_and_tracks_both_batches(self):
+        day = date(2026, 12, 7)
+        clips = [Clip.from_screen(day, "camera", f"00:00:{i:02}", 3) for i in range(4)]
+        client = Mock()
+        client.cameras.return_value = ["camera"]
+        client.selected.return_value = 2
+        client.counters.side_effect = [(0, 0, 47), (0, 0, 47), (2, 0, 47),
+                                       (1, 1, 47), (1, 1, 47)]
+        args = SimpleNamespace(camera="camera", limit=4, command="run", dry_run=False,
+                               date=day, start_date=None, end_date=None)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            config = dict(download_root=root, timeout_seconds=5, retry_limit=3, refill_size=2)
+            with Ledger(root / "state.db") as ledger, patch(
+                "main.collect", side_effect=[(clips[:2], 2), (clips[2:], 2)]
+            ), patch("main.time.sleep"), patch("main.settle_queue", return_value=0):
+                run(args, config, ledger, client)
+                self.assertEqual(client.submit.call_count, 2)
+                self.assertEqual(ledger.inflight(day, "camera")[2], ((1, 1, 47), clips[2:]))
 
     def test_queue_popup_with_possible_partial_submission_keeps_batch(self):
         day = date(2026, 12, 9)
@@ -266,6 +287,7 @@ class DownloadTests(unittest.TestCase):
                 self.page = 0
                 self.clicks = []
                 self.opened = 0
+                self.queued = set()
 
             def open_day(self, *_):
                 self.opened += 1
@@ -274,7 +296,8 @@ class DownloadTests(unittest.TestCase):
             def observe(self, strict):
                 times = (range(35), range(25, 51))[self.page]
                 cards = [SimpleNamespace(stamp=f"00:59:{number:02d}", duration=15,
-                                         checked=number in self.clicks) for number in times]
+                                         checked=number in self.clicks,
+                                         selectable=number not in self.queued) for number in times]
                 return None, cards, self.page * 100
 
             def advance(self, _):
@@ -307,6 +330,7 @@ class DownloadTests(unittest.TestCase):
 
                 replay.clicks.clear()
                 replay.page = 0  # Earlier clips are visible, but the last clip is off-screen.
+                replay.queued = set(range(50))
                 tail, _ = collect(replay, ledger, root, day, camera, 1, 3, False, False,
                                   excluded=set(first), resume_after=first)
                 self.assertEqual(replay.opened, 1)

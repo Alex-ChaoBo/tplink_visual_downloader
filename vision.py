@@ -17,6 +17,7 @@ class Card:
     stamp: str
     duration: int
     box: tuple
+    selectable: bool = True
 
 
 class Vision:
@@ -84,6 +85,13 @@ class Vision:
         candidates = []
         for contour in contours:
             x, y, cw, ch = cv2.boundingRect(contour)
+            # Queued cards replace the trailing checkbox with a white clock
+            # at the leading edge. Keep their identities for scroll overlap.
+            if (14 * scale <= cw <= 18 * scale and 14 * scale <= ch <= 18 * scale
+                    and 0.13 < cv2.contourArea(contour) / (cw * ch) < 0.24):
+                clock = gray[y:y+ch, x:x+cw]
+                if 0.22 < (clock > 200).mean() < 0.38 and np.median(clock) < 80:
+                    candidates.append((x + round(137 * scale), y, cw, ch, None))
             if x < 62 * scale or not (12 * scale <= cw <= 21 * scale and
                                       12 * scale <= ch <= 21 * scale and abs(cw - ch) <= 2):
                 continue
@@ -121,9 +129,11 @@ class Vision:
             box = (left, top, right, label_y + round(18 * scale))
             stamp, length = self.read_label(patch, scale)
             if not stamp or not length:
-                uncertain.append(box)
+                if checked is not None:
+                    uncertain.append(box)
                 continue
-            cards.append(Card(x + cw//2, y + ch//2, checked, stamp, length, box))
+            cards.append(Card(x + cw//2, y + ch//2, bool(checked), stamp, length, box,
+                              selectable=checked is not None))
         return cards, uncertain
 
 

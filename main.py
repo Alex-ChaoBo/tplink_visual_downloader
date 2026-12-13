@@ -128,6 +128,10 @@ def collect(client, ledger, root, day, camera, limit, retry_limit, dry_run, only
             found.add(clip)
             if clip in excluded:
                 continue
+            if not getattr(card, "selectable", True):
+                if ledger.done(clip):
+                    continue
+                raise RuntimeError(f"Recording {card.stamp} has a queue indicator without a tracked batch.")
             if not dry_run:
                 with ledger.connection:
                     ledger.register(clip)
@@ -193,7 +197,7 @@ def wait_for_batch(client, ledger, root, clips, before, timeout):
             sizes = {path: path.stat().st_size for path in exports_for_day(root, day)}
             if sizes == previous_sizes:
                 stable = [path for path, size in sizes.items() if size]
-                missing = [clip for clip in clips if not ledger.reconcile(root, clip, stable, stable=True)]
+                missing = ledger.reconcile_batch(root, clips, stable)
                 if file_only and not missing:
                     return (len(clips), 0), []
                 if not file_only and len(missing) <= observed[1]:
@@ -208,9 +212,41 @@ def wait_for_batch(client, ledger, root, clips, before, timeout):
     raise RuntimeError("Batch timed out before download counts and verified files agreed.")
 
 
+def settle_queue(client, ledger, root, pending, timeout):
+    """Shared counters cover all submissions. Attribute results by stable file identity."""
+    deadline = time.monotonic() + timeout
+    previous = None
+    day = next(iter(pending.values()))[1][0].start.date()
+    while time.monotonic() < deadline:
+        active, _, _ = client.counters()
+        if active:
+            logging.info("Draining queue: %d active", active)
+            previous = None
+        else:
+            sizes = {p: p.stat().st_size for p in exports_for_day(root, day)}
+            if sizes == previous:
+                stable = [p for p, size in sizes.items() if size]
+                failed = 0
+                for batch, (_, clips) in pending.items():
+                    missing = ledger.reconcile_batch(root, clips, stable)
+                    verified = len(clips) - len(missing)
+                    ledger.finish(batch, missing, verified, "partial" if missing else "complete")
+                    failed += len(missing)
+                    logging.info("batch=%d expected=%d verified=%d missing=%d",
+                                 batch, len(clips), verified, len(missing))
+                return failed
+            previous = sizes
+        time.sleep(1)
+    raise RuntimeError("Queue settlement timed out; pending batches preserved for resume.")
+
+
 def resume_queue(client, ledger, root, day, camera, timeout):
     ledger.recover_batches()
-    for batch, (before, clips) in ledger.inflight(day, camera).items():
+    pending = ledger.inflight(day, camera)
+    if len(pending) > 1 or any(before[0] for before, _ in pending.values()):
+        settle_queue(client, ledger, root, pending, timeout)
+        return
+    for batch, (before, clips) in pending.items():
         now = client.counters()
         missing = clips
         if not now[0]:
@@ -243,19 +279,34 @@ def run(args, config, ledger, client):
             staged = None
             resume_after = ()
             overlap_selection = config.get("overlap_selection", True)
+            refill = config.get("refill_size", 30) if overlap_selection and args.command == "run" else 0
+            if type(refill) is not int or not 0 <= refill < 50:
+                raise ValueError("refill_size must be between 0 and 49")
+            pending = {}
             if not args.dry_run:
                 resume_queue(client, ledger, root, day, camera, config["timeout_seconds"])
             while remaining is None or remaining > 0:
+                if staged is not None and not staged[0]:
+                    logging.info("%s %s: reached the end during preselection", day, camera)
+                    break
                 capacity = 50
                 if not args.dry_run:
                     counters = client.counters()
-                    if counters[0]:
+                    if counters[0] and not pending:
                         raise RuntimeError("Wait for existing downloads before starting a batch.")
                     capacity = queue_capacity(counters)
                     if not capacity:
                         raise RuntimeError("Download queue is full, including failed entries.")
                 limit = min(capacity, batch_ceiling, remaining or 50)
-                if staged is not None and len(staged[0]) <= limit:
+                if refill and not args.dry_run and not pending and args.limit and args.limit > refill:
+                    limit = min(limit, refill)
+                using_staged = staged is not None and len(staged[0]) <= limit
+                if pending and not using_staged:
+                    settle_queue(client, ledger, root, pending, config["timeout_seconds"])
+                    pending.clear()
+                    staged = None
+                    continue
+                if using_staged:
                     clips, seen = staged
                 else:
                     if staged is not None:
@@ -272,12 +323,15 @@ def run(args, config, ledger, client):
                     break
                 if any(clip in retry_session_count for clip in clips):
                     raise RuntimeError("A clip selected for retry has already been attempted in this run.")
-                before = client.counters()
-                if before[0] or queue_capacity(before) < len(clips) or client.selected() != len(clips):
+                # A staged batch already has a fresh queue check from this iteration.
+                # A newly collected batch needs another check after scrolling and selection.
+                before = counters if using_staged else client.counters()
+                if (before[0] and not pending) or queue_capacity(before) < len(clips) or client.selected() != len(clips):
                     raise RuntimeError("Count changed before submission. Download was stopped.")
                 start = time.monotonic()
                 batch = ledger.start(clips, before)
-                logging.info("Submitting batch %s (%d selected)", batch, len(clips))
+                logging.info("Submitting batch %s (%d selected, active=%d, failed=%d)",
+                             batch, len(clips), before[0], before[2])
                 try:
                     client.submit(len(clips))
                 except QueueLimitError:
@@ -288,6 +342,9 @@ def run(args, config, ledger, client):
                             f"Batch {batch} was preserved for reconciliation."
                         )
                     ledger.reject(batch, clips)
+                    if pending:
+                        settle_queue(client, ledger, root, pending, config["timeout_seconds"])
+                        pending.clear()
                     if len(clips) == 1:
                         raise RuntimeError("The client rejected even one new clip; queue is full.")
                     batch_ceiling = len(clips) // 2
@@ -296,20 +353,52 @@ def run(args, config, ledger, client):
                                     batch_ceiling)
                     continue
                 left = None if remaining is None else remaining - len(clips)
+                rolling = bool(pending) or (refill > 0 and 50 - before[2] > 1)
+                if rolling:
+                    pending[batch] = (before, clips)
                 stage_error = None
                 if (args.command == "run" and overlap_selection
                         and (left is None or left > 0)):
                     logging.info("Preparing the next selection while batch %s downloads", batch)
+                    selection_started = time.monotonic()
                     try:
+                        next_size = min(refill, max(1, 49 - before[2])) if rolling else queue_capacity(before)
+                        excluded = {c for _, group in pending.values() for c in group} if rolling else set(clips)
                         staged = collect(
                             client, ledger, root, day, camera,
-                            min(queue_capacity(before), batch_ceiling, left or 50),
-                            config["retry_limit"], False, False, excluded=set(clips),
+                            min(next_size, batch_ceiling, left or 50),
+                            config["retry_limit"], False, False, excluded=excluded,
                             resume_after=clips,
                         )
+                        logging.info("Next selection ready: %d clip(s), elapsed=%.2fs",
+                                     len(staged[0]), time.monotonic() - selection_started)
                     except RuntimeError as error:
                         stage_error = error
                         logging.warning("Next selection stopped; reconciling current batch first: %s", error)
+                if rolling:
+                    remaining = left
+                    if staged and staged[0]:
+                        deadline = time.monotonic() + config["timeout_seconds"]
+                        while time.monotonic() < deadline:
+                            current = client.counters()
+                            if queue_capacity(current) >= len(staged[0]):
+                                logging.info("Refill ready: active=%d free=%d", current[0], queue_capacity(current))
+                                break
+                            if not current[0]:
+                                staged = None
+                                break
+                            time.sleep(1)
+                        else:
+                            raise RuntimeError("Timed out waiting for refill capacity.")
+                        if staged:
+                            continue
+                    failed = settle_queue(client, ledger, root, pending, config["timeout_seconds"])
+                    pending.clear()
+                    if stage_error:
+                        raise stage_error
+                    if failed:
+                        staged = None
+                    continue
                 counts, missing = wait_for_batch(
                     client, ledger, root, clips, before, config["timeout_seconds"])
                 verified = len(clips) - len(missing)
@@ -329,6 +418,9 @@ def run(args, config, ledger, client):
                 if stage_error is not None and "btnCloudRecord" in str(stage_error):
                     logging.warning("Returning to serial selection for this camera after the cloud tab changed.")
                     overlap_selection = False
+                    resume_after = ()
+                elif stage_error is not None and str(stage_error).startswith("Recognition uncertain:"):
+                    logging.warning("Reopening the list after transient recognition failure during download.")
                     resume_after = ()
                 elif stage_error is not None:
                     raise stage_error

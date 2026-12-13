@@ -142,12 +142,15 @@ class Ledger:
 
     def success(self, clip, path, size):
         with self.connection:
-            self.register(clip)
-            self.connection.execute(
-                """UPDATE recordings SET local_path=?,file_size=?,download_status='success',
-                verification_status='passed',error_message=NULL,updated_at=CURRENT_TIMESTAMP
-                WHERE (date,camera_id,start_time,end_time)=(?,?,?,?)""",
-                (str(path), size, *clip.key))
+            self._write_success(clip, path, size)
+
+    def _write_success(self, clip, path, size):
+        self.register(clip)
+        self.connection.execute(
+            """UPDATE recordings SET local_path=?,file_size=?,download_status='success',
+            verification_status='passed',error_message=NULL,updated_at=CURRENT_TIMESTAMP
+            WHERE (date,camera_id,start_time,end_time)=(?,?,?,?)""",
+            (str(path), size, *clip.key))
 
     def recover_batches(self):
         with self.connection:
@@ -191,11 +194,14 @@ class Ledger:
 
     def confirmation(self, clip):
         with self.connection:
-            self.register(clip)
-            self.connection.execute(
-                """UPDATE recordings SET download_status='review', verification_status='review',
-                error_message='Ambiguous export match', updated_at=CURRENT_TIMESTAMP
-                WHERE (date,camera_id,start_time,end_time)=(?,?,?,?)""", clip.key)
+            self._write_confirmation(clip)
+
+    def _write_confirmation(self, clip):
+        self.register(clip)
+        self.connection.execute(
+            """UPDATE recordings SET download_status='review', verification_status='review',
+            error_message='Ambiguous export match', updated_at=CURRENT_TIMESTAMP
+            WHERE (date,camera_id,start_time,end_time)=(?,?,?,?)""", clip.key)
 
     def reject(self, batch, clips):
         with self.connection:
@@ -208,9 +214,17 @@ class Ledger:
                 [clip.key for clip in clips])
 
     def reconcile(self, root, clip, candidates, stable=False):
+        with self.connection:
+            return self._reconcile(root, clip, candidates, stable)
+
+    def reconcile_batch(self, root, clips, stable_files):
+        with self.connection:
+            return [clip for clip in clips if not self._reconcile(root, clip, stable_files, True)]
+
+    def _reconcile(self, root, clip, candidates, stable):
         matches = self.match_exports(root, clip, candidates)
         if len(matches) > 1:
-            self.confirmation(clip)
+            self._write_confirmation(clip)
             return False
         recorded = self.connection.execute(
             """SELECT local_path,file_size FROM recordings
@@ -230,13 +244,12 @@ class Ledger:
                         continue
             except OSError:
                 continue
-            self.success(clip, relative, size)
+            self._write_success(clip, relative, size)
             return True
         if recorded:
-            with self.connection:
-                self.connection.execute(
-                    """UPDATE recordings SET verification_status='pending'
-                    WHERE (date,camera_id,start_time,end_time)=(?,?,?,?)""", clip.key)
+            self.connection.execute(
+                """UPDATE recordings SET verification_status='pending'
+                WHERE (date,camera_id,start_time,end_time)=(?,?,?,?)""", clip.key)
         return False
 
     def match_exports(self, root, clip, candidates):

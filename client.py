@@ -50,13 +50,13 @@ class Client:
         else:
             search = self.window.descendants()
         items = [item for item in search
-                 if item.element_info.automation_id.rsplit(".", 1)[-1] == suffix
+                 if (item.element_info.automation_id or "").rsplit(".", 1)[-1] == suffix
                  and item.is_visible()]
         if not items and suffix in COUNTER_IDS:
             # Qt may expose the download popup as a separate top-level window.
             roots = Desktop(backend="uia").windows(process=self.window.process_id())
             items = [item for root in roots for item in root.descendants()
-                     if item.element_info.automation_id.rsplit(".", 1)[-1] == suffix
+                     if (item.element_info.automation_id or "").rsplit(".", 1)[-1] == suffix
                      and item.is_visible()]
         # A Qt popup can be exposed through overlapping providers.
         unique = {tuple((r.left, r.top, r.right, r.bottom)): item
@@ -77,7 +77,7 @@ class Client:
             if info.automation_id:
                 self.ids.setdefault(info.automation_id.rsplit(".", 1)[-1], info.automation_id)
             name = re.sub(r"(?<!\d)\d{11}(?!\d)", "[redacted]", info.name or "")
-            if info.control_type == "Edit" or info.automation_id.endswith("btnLogin"):
+            if info.control_type == "Edit" or (info.automation_id or "").endswith("btnLogin"):
                 name = "[redacted]"
             lines.append(f"{info.control_type}\t{info.automation_id}\t{name}\t{item.rectangle()}")
         (self.debug / "controls.tsv").write_text("\n".join(lines), encoding="utf-8")
@@ -105,7 +105,7 @@ class Client:
         if actual != (day.year, day.month, day.day):
             raise RuntimeError(f"Date was not accepted: {actual}")
         self.open_camera(camera)
-        cloud = self.control("btnCloudRecord")
+        cloud = self.wait_control("btnCloudRecord", 10)
         if not cloud.is_selected():
             cloud.click_input()
         switched = time.monotonic()

@@ -4,4 +4,5 @@ database: state/downloads.sqlite3
 debug_directory: debug
 timeout_seconds: 600
 retry_limit: 3
+refill_size: 30
 
