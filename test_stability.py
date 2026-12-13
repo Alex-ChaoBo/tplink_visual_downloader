@@ -173,6 +173,7 @@ class Stability(unittest.TestCase):
 
     @patch("main.time.sleep")
     def test_rolling_queue_50_plus_1_and_audit(self, _):
+        self.config["adaptive_refill"] = False
         client = Replay(self.root)
         with Ledger(self.db) as ledger:
             run(self.args, self.config, ledger, client)
@@ -389,3 +390,15 @@ class Stability(unittest.TestCase):
             self.assertEqual(api.SetCursorPos.call_count, 2)
             self.assertGreaterEqual(clock[0], 0.75)
             self.assertLess(clock[0], 1)
+
+    @patch("main.time.sleep")
+    def test_adaptive_fast_downloads(self, _):
+        client = Replay(self.root)
+        with Ledger(self.db) as ledger:
+            run(self.args, self.config, ledger, client)
+        self.assertEqual(client.submissions, [10] + [5]*8 + [1])
+        self.assertTrue(self.reports()[0]["complete"])
+
+    def test_refill_boundaries(self):
+        from main import refill_target
+        self.assertEqual([refill_target(n) for n in (0,4,5,20,21,49)], [5,5,10,10,15,15])

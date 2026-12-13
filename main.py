@@ -14,6 +14,10 @@ from exports import Index, Monitor, retry_io, scan
 from progress import Progress
 
 
+def refill_target(active):
+    return 5 if active < 5 else 10 if active <= 20 else 15
+
+
 def select_screen(client, rect, pairs, pending, selected, limit, scroll, first_screen):
     if scroll == -1 and first_screen and not selected and 1 < len(pairs) <= limit and all(
         clip in pending for clip, _ in pairs
@@ -271,10 +275,23 @@ def collect(client, ledger, root, day, camera, limit, retry_limit, dry_run, only
                 continue
             pending.add(clip)
         if pending:
-            select_screen(client, rect, list(zip(identities, cards)), pending, selected,
-                          limit, scroll, not previous)
-            if len(selected) == limit:
-                return selected, len(found)
+            adaptive = wait_for_anchors and getattr(ledger, "adaptive", False)
+            while pending:
+                # Sample only at milestones, never once per click.
+                stop = min(limit, (len(selected) // 5 + 1) * 5) if adaptive else limit
+                select_screen(client, rect, list(zip(identities, cards)), pending, selected,
+                              stop, scroll, not previous)
+                pending.difference_update(selected)
+                if len(selected) >= limit:
+                    return selected, len(found)
+                if adaptive and len(selected) == stop:
+                    current = client.counters()
+                    target = min(limit, refill_target(current[0]))
+                    logging.info("Adaptive refill: active=%d free=%d selected=%d target=%d",
+                                 current[0], queue_capacity(current), len(selected), target)
+                    if len(selected) >= target:
+                        return selected, len(found)
+                    limit = target
         if progress and not selected and not excluded and not dry_run and not only_failed and identities:
             if all(ledger.done(c) for c in identities):
                 progress.save(identities[-1])
@@ -568,6 +585,12 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
     refill = config.get("refill_size", 12) if overlap_selection and args.command == "run" else 0
     if type(refill) is not int or not 0 <= refill < 50:
         raise ValueError("refill_size must be between 0 and 49")
+    ledger.adaptive = bool(refill and config.get("adaptive_refill", refill >= 5))
+    initial = config.get("initial_batch_size", 10)
+    if type(initial) is not int or not 1 <= initial <= 50:
+        raise ValueError("initial_batch_size must be between 1 and 50")
+    if ledger.adaptive:
+        logging.info("Adaptive refill enabled: first=%d, subsequent=5/10/15", initial)
     pending = {}
     if not args.dry_run:
         resume_queue(client, ledger, root, day, camera, config["timeout_seconds"])
@@ -598,7 +621,9 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
                     continue
                 raise RuntimeError("Download queue is full, including failed entries.")
         limit = min(capacity, batch_ceiling, remaining or 50)
-        if refill and not args.dry_run and not pending and args.limit and args.limit > refill:
+        if ledger.adaptive and refill and not args.dry_run and not pending:
+            limit = min(limit, initial)
+        elif refill and not args.dry_run and not pending and args.limit and args.limit > refill:
             limit = min(limit, refill)
         using_staged = staged is not None and len(staged[0]) <= limit
         if pending and not using_staged:
@@ -693,6 +718,9 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
             selection_started = time.monotonic()
             try:
                 next_size = min(refill, max(1, 49 - before[2])) if rolling else queue_capacity(before)
+                if rolling and ledger.adaptive:
+                    # Estimate the upper bound now, then use live readings during selection.
+                    next_size = min(refill_target(before[0] + len(clips)), 50 - before[2])
                 excluded = {c for _, group in pending.values() for c in group} if rolling else set(clips)
                 staged = preselect(
                     client, config, ledger, root, day, camera,
@@ -740,6 +768,7 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
             elif stage_error and "btnCloudRecord" in str(stage_error):
                 logging.warning("Cloud page changed; reverting to serial mode for this camera")
                 overlap_selection, refill, resume_after = False, 0, ()
+                ledger.adaptive = False
             elif stage_error:
                 raise stage_error
             continue
@@ -774,7 +803,7 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
             raise stage_error
 
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 RUNTIME_FILES = ("main.py", "client.py", "download.py", "exports.py", "progress.py", "vision.py", "verify.py")
 
 
