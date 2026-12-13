@@ -144,24 +144,34 @@ class Stability(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "no new submission"):
                 retry_io(Mock(side_effect=OSError()), timeout=0)
 
-    def test_background_check_never_commits_live_download(self):
-        clip = clip_at(8)
-        with Ledger(self.db) as ledger, Monitor(self.root, DAY) as monitor:
-            batch = ledger.start([clip], (0, 0, 0))
-            monitor.track(batch, [clip])
-            path = export(self.root, clip)
-            monitor.refresh()
-            monitor._check_files()
-            self.assertEqual(monitor.ready[batch], set())
+    def test_camera_index_only_refreshes_at_reconciliation(self):
+        with Monitor(self.root, DAY) as monitor:
+            path = export(self.root, clip_at(8))
+            monitor.sample_time -= 600
+            self.assertNotIn(path, monitor.current().sizes)
+            self.assertNotIn(path, monitor.refresh().stable)
             monitor.sample_time -= 1
-            monitor.refresh()
-            monitor._check_files()
-            self.assertEqual(monitor.ready[batch], {path})
-            self.assertFalse(ledger.done(clip))
+            self.assertIn(path, monitor.refresh().stable)
             path.write_bytes(b"new size")
-            monitor.refresh()
-            monitor._check_files()
-            self.assertEqual(monitor.ready[batch], set())
+            self.assertNotIn(path, monitor.refresh().stable)
+
+    def test_badge_caches_failures_and_checks_stalls(self):
+        from main import QueueReader
+        client = Mock()
+        client.counters.side_effect = [(0, 4, 2), (5, 9, 3), (0, 14, 3)]
+        client.badge.side_effect = [5, 5, None]
+        reader = QueueReader(client)
+        with patch("main.time.monotonic") as now:
+            now.return_value = 1
+            self.assertEqual(reader.read(), (0, 4, 2))
+            now.return_value = 3
+            self.assertEqual(reader.read(), (5, 4, 2))
+            self.assertEqual(reader.read(), (5, 4, 2))
+            client.counters.assert_called_once()
+            now.return_value = 65
+            self.assertEqual(reader.read(), (5, 9, 3))
+            now.return_value = 67
+            self.assertEqual(reader.read(), (0, 14, 3))
 
     def test_partial_screen_recovery_does_not_click(self):
         client = Mock()

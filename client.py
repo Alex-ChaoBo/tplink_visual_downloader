@@ -535,6 +535,25 @@ class Client:
         mouse.move(coords=(logo.x, logo.y))
         time.sleep(0.35)
 
+    def badge(self):
+        # The Qt toolbar contracts to the icon width when the badge disappears.
+        try:
+            widget = self.control("widgetDownload")
+            children = {item.element_info.automation_id.split(".")[-1]: item
+                        for item in widget.children() if item.is_visible()}
+            label = children.get("labelDownloadNum")
+            if label is not None:
+                value = label.window_text().strip()
+                if value.isdecimal() and 0 <= int(value) <= 50:
+                    return int(value)
+            elif "btnDownload" in children:
+                width = widget.rectangle().width()
+                if 0 < width == children["btnDownload"].rectangle().width():
+                    return 0
+        except (RuntimeError, OSError, AttributeError) as error:
+            logging.warning("Queue badge unavailable: %s", error)
+        return None
+
     def counters(self):
         last_error = None
         for attempt in range(1, 4):
@@ -548,6 +567,7 @@ class Client:
         raise RuntimeError(f"Could not read download-center counters after 3 attempts: {last_error}") from last_error
 
     def read_counters(self):
+        self.window.set_focus()
         button = self.control("btnDownload")
         if self.control("btnDownloading", optional=True) is None:
             logging.info("Opening the download center")
@@ -652,16 +672,19 @@ class Client:
             raise RuntimeError("Selection mismatch. Download was stopped.")
         if self.control("btnDownloading", optional=True) is not None:
             raise RuntimeError("Download center is covering the replay page.")
+        started = time.monotonic()
         self.control("btnDownloadRecord").click_input()
+        logging.info("Download clicked; confirming selection reset and checking for queue limit")
         deadline = time.monotonic() + 2
         while True:
             if self.dismiss_queue_limit():
                 raise QueueLimitError("Client reported the download queue limit.")
+            if self.selected() == 0:
+                logging.info("Submission confirmed after %.2fs", time.monotonic() - started)
+                return
             if time.monotonic() >= deadline:
-                break
-            time.sleep(0.2)
-        if self.selected() != 0:
-            raise RuntimeError("Client did not clear the selection after submission.")
+                raise RuntimeError("Client did not clear the selection after submission.")
+            time.sleep(0.15)
 
     def dismiss_queue_limit(self):
         windows = Desktop(backend="uia").windows(process=self.window.process_id())
