@@ -412,3 +412,56 @@ class Stability(unittest.TestCase):
     def test_refill_boundaries(self):
         from main import refill_target
         self.assertEqual([refill_target(n) for n in (0,4,5,20,21,49)], [5,5,10,10,15,15])
+
+    @patch("main.time.sleep")
+    def test_idle_recovery_checks_center_once_and_defers_unmatched(self, _):
+        from main import QueueReader, resume_queue
+        client = Mock()
+        client.counters.return_value = (0, 1248, 0)
+        with Ledger(self.db) as ledger:
+            ledger.queue_reader = QueueReader(client)
+            clips = [clip_at(i) for i in (3, 8, 14)]
+            ledger.start(clips[:2], (0, 1245, 0))
+            ledger.start(clips[2:], (2, 1245, 0))
+            resume_queue(client, ledger, self.root, DAY, "cam", 60)
+            client.counters.assert_called_once()
+            self.assertFalse(ledger.inflight(DAY, "cam"))
+            self.assertTrue(all(ledger.awaiting_export(c) for c in clips))
+            path = export(self.root, clips[0])
+            self.assertTrue(ledger.reconcile(self.root, clips[0], [path]))
+            self.assertFalse(ledger.awaiting_export(clips[0]))
+
+    @patch("main.time.sleep")
+    def test_restart_refills_first_free_slot_before_settling_old_batch(self, _):
+        client = Replay(self.root)
+        client.counters = Mock(side_effect=[(50, 0, 0), (49, 1, 0), (49, 1, 0),
+                                            (0, 51, 0), (0, 51, 0)])
+        previous = [clip_at(i) for i in range(50)]
+        with Ledger(self.db) as ledger:
+            ledger.start(previous, (0, 0, 0))
+        original = client.submit
+        def submit(count):
+            self.assertEqual(client.clicks, [50])
+            self.assertEqual(client.counters.call_count, 3)
+            for clip in previous:
+                export(self.root, clip)
+            original(count)
+        client.submit = submit
+        self.args.limit = 1
+        with Ledger(self.db) as ledger:
+            run(self.args, self.config, ledger, client)
+            self.assertFalse(ledger.inflight(DAY, "cam"))
+            self.assertTrue(all(ledger.done(c) for c in previous))
+        self.assertEqual(client.submissions, [1])
+
+    @patch("main.time.sleep")
+    def test_restart_idle_missing_does_not_delay_new_submission(self, _):
+        client = Replay(self.root)
+        self.args.limit = 1
+        with Ledger(self.db) as ledger:
+            ledger.start([clip_at(0)], (0, 0, 0))
+            with self.assertRaisesRegex(RuntimeError, "Incomplete camera"):
+                run(self.args, self.config, ledger, client)
+            self.assertTrue(ledger.awaiting_export(clip_at(0)))
+            self.assertTrue(ledger.done(clip_at(1)))
+            self.assertEqual(ledger.attempts(clip_at(0)), 1)

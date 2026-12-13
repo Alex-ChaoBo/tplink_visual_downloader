@@ -131,6 +131,11 @@ class Ledger:
             clip.key).fetchone()
         return row[0] if row else 0
 
+    def awaiting_export(self, clip):
+        return self.connection.execute(
+            """SELECT 1 FROM recordings WHERE (date,camera_id,start_time,end_time)=(?,?,?,?)
+            AND download_status='review'""", clip.key).fetchone() is not None
+
     def failed(self, clip):
         return self.connection.execute(
             """SELECT 1 FROM recordings WHERE (date,camera_id,start_time,end_time)=(?,?,?,?)

@@ -286,6 +286,8 @@ def collect(client, ledger, root, day, camera, limit, retry_limit, dry_run, only
                 dry_run and ledger.done(clip)
             ):
                 continue
+            if attempts and not only_failed and ledger.awaiting_export(clip):
+                continue
             if attempts and progress and progress.reserved_failures and ledger.failed(clip):
                 logging.info("Keeping failed item reserved until the client queue is clear: %s", clip.start)
                 continue
@@ -410,17 +412,29 @@ def settle_queue(client, ledger, root, pending, timeout):
     deadline = time.monotonic() + timeout
     previous = None
     day = next(iter(pending.values()))[1][0].start.date()
+    idle = None
+    checks = 0
     while time.monotonic() < deadline:
-        reader = getattr(ledger, "queue_reader", None)
-        if reader and reader.read()[0]:
-            logging.info("Waiting for remaining downloads via queue badge")
-            time.sleep(2)
-            continue
-        active, success, failures = client.counters()
-        if reader:
-            reader.last = (active, success, failures)
-            reader.changed = reader.read_at = time.monotonic()
-        logging.info("Queue counters: active=%d success=%d failed=%d", active, success, failures)
+        if idle is None:
+            reader = getattr(ledger, "queue_reader", None)
+            if reader:
+                first = reader.last is None
+                current = reader.read()
+                if current[0]:
+                    logging.info("Waiting for remaining downloads via queue badge")
+                    time.sleep(2)
+                    continue
+                # The initial baseline already came from the full download center.
+                counters = current if first else client.counters()
+                reader.last = counters
+                reader.changed = reader.read_at = time.monotonic()
+            else:
+                counters = client.counters()
+            active, success, failures = counters
+            logging.info("Queue counters: active=%d success=%d failed=%d", *counters)
+            if not active:
+                idle = counters
+                checks = 0
         if active:
             logging.info("Draining queue: %d active", active)
             previous = None
@@ -433,15 +447,24 @@ def settle_queue(client, ledger, root, pending, timeout):
                            for batch, (_, group) in pending.items()}
                 missing_all = [c for group in results.values() for c in group]
                 if retry_failures(client, ledger, missing_all, failures, stable):
-                    previous = None
+                    previous = idle = None
+                    if reader:
+                        reader.last = None
                     continue
                 if len(missing_all) > failures:
-                    # A zero active count may precede the file appearing on SMB.
-                    # Never manufacture failures and resubmit in this window.
-                    logging.warning("Waiting for exports: %d missing, %d client failures",
-                                    len(missing_all), failures)
-                    time.sleep(1)
-                    continue
+                    checks += 1
+                    if checks == 1:
+                        for batch, unresolved in results.items():
+                            for clip in unresolved:
+                                logging.warning("Unmatched export batch=%s camera=%s start=%s end=%s candidates=%d",
+                                                batch, clip.camera, clip.start, clip.end, len(stable.matches(clip)))
+                    if checks <= 3:
+                        logging.info("Queue idle. File-only recheck %d/3 for %d clips", checks, len(missing_all))
+                        time.sleep(2)
+                        continue
+                    for clip in missing_all:
+                        ledger.confirmation(clip, "Queue idle; export unconfirmed")
+                    logging.warning("Marked %d unresolved clips for review; continuing", len(missing_all))
                 for batch, (_, clips) in pending.items():
                     missing = results[batch]
                     verified = len(clips) - len(missing)
@@ -475,6 +498,9 @@ def resume_queue(client, ledger, root, day, camera, timeout):
             if client.counters() == before:
                 ledger.finish(batch, missing, len(clips) - len(missing), "submission-not-observed")
                 continue
+        if not now[0]:
+            settle_queue(client, ledger, root, pending, timeout)
+            return
         start = time.monotonic()
         counts, missing = wait_for_batch(client, ledger, root, clips, before, timeout)
         verified = len(clips) - len(missing)
@@ -633,7 +659,15 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
         logging.info("Adaptive refill enabled: first=%d, subsequent=5/10/15", initial)
     pending = {}
     if not args.dry_run:
-        resume_queue(client, ledger, root, day, camera, config["timeout_seconds"])
+        if refill:
+            ledger.recover_batches()
+            pending = ledger.inflight(day, camera)
+            if pending:
+                logging.info("Resuming %d batches for %s %s; deferring file checks until idle",
+                             len(pending), day, camera)
+        else:
+            resume_queue(client, ledger, root, day, camera, config["timeout_seconds"])
+    slot_deadline = None
     while remaining is None or remaining > 0:
         if staged is not None and not staged[0]:
             logging.info("%s %s: reached the end during preselection", day, camera)
@@ -655,18 +689,30 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
             capacity = queue_capacity(counters)
             if not capacity:
                 if pending and counters[0]:
+                    if slot_deadline is None:
+                        slot_deadline = time.monotonic() + config["timeout_seconds"]
+                        logging.info("Queue full; waiting for the first free slot")
+                    if time.monotonic() >= slot_deadline:
+                        raise RuntimeError("Timed out waiting for a free slot; pending batches preserved.")
+                    time.sleep(2)
+                    continue
+                if pending:
                     settle_queue(client, ledger, root, pending, config["timeout_seconds"])
                     pending.clear()
-                    staged, resume_after = None, ()
                     continue
                 raise RuntimeError("Download queue is full, including failed entries.")
+        slot_deadline = None
         limit = min(capacity, batch_ceiling, remaining or 50)
-        if ledger.adaptive and refill and not args.dry_run and not pending:
+        if pending and staged is None:
+            target = refill_target(counters[0]) if ledger.adaptive else refill
+            limit = min(limit, target)
+            logging.info("Resume refill: active=%d free=%d selecting up to %d", counters[0], capacity, limit)
+        elif ledger.adaptive and refill and not args.dry_run and not pending:
             limit = min(limit, initial)
         elif refill and not args.dry_run and not pending and args.limit and args.limit > refill:
             limit = min(limit, refill)
         using_staged = staged is not None and len(staged[0]) <= limit
-        if pending and not using_staged:
+        if pending and staged is not None and not using_staged:
             failed = settle_queue(client, ledger, root, pending, config["timeout_seconds"])
             pending.clear()
             if failed:
@@ -682,9 +728,10 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
                 if resume_after:
                     resume_after = discard_selection(client, resume_after, len(staged[0]))
             try:
+                excluded = retry_session_count.union(c for _, group in pending.values() for c in group)
                 clips, seen = collect(client, ledger, root, day, camera, limit,
                                       config["retry_limit"], args.dry_run,
-                                      args.command == "retry", excluded=retry_session_count,
+                                      args.command == "retry", excluded=excluded,
                                       resume_after=resume_after)
             except SelectionMismatch as error:
                 if selection_failures >= 2:
@@ -699,6 +746,9 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
             ledger.recover_batches()
         logging.info("%s %s visible_unique=%s pending=%s", day, camera, seen, len(clips))
         if args.dry_run or not clips:
+            if pending:
+                settle_queue(client, ledger, root, pending, config["timeout_seconds"])
+                pending.clear()
             break
         if any(clip in retry_session_count for clip in clips):
             raise RuntimeError("A clip selected for retry has already been attempted in this run.")
@@ -844,7 +894,7 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
             raise stage_error
 
 
-VERSION = "1.2.0"
+VERSION = "1.2.2"
 RUNTIME_FILES = ("main.py", "client.py", "download.py", "exports.py", "progress.py", "vision.py", "verify.py")
 
 
