@@ -4,7 +4,7 @@ import logging
 import os
 import time
 from contextlib import contextmanager
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from itertools import groupby
 from pathlib import Path
 
@@ -527,10 +527,19 @@ def main():
     database = base / config["database"]
     debug = base / config["debug_directory"]
     texts = [logging.StreamHandler()]
+    session_log = None
     if args.command in ("run", "retry"):
-        database.parent.mkdir(parents=True, exist_ok=True)
+        log_directory = database.parent / "logs"
+        log_directory.mkdir(parents=True, exist_ok=True)
+        started = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        session_log = log_directory / f"{args.command}-{started}-{os.getpid()}.log"
+        texts.append(logging.FileHandler(session_log, mode="x", encoding="utf-8"))
         texts.append(logging.FileHandler(database.parent / "run.log", encoding="utf-8"))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", handlers=texts)
+    if session_log is not None:
+        logging.info("本次日志文件 %s", session_log)
+        logging.info("Run options: command=%s date=%s start_date=%s end_date=%s camera=%s dry_run=%s limit=%s",
+                     args.command, args.date, args.start_date, args.end_date, args.camera, args.dry_run, args.limit)
     if args.command == "status":
         with Ledger(database) as ledger:
             rows = ledger.connection.execute(
@@ -553,11 +562,18 @@ def main():
                 for card in cards]}, ensure_ascii=False))
         else:
             run(args, config, ledger, client)
+            logging.info("Run finished")
 
 
 if __name__ == "__main__":
     try:
         main()
+    except KeyboardInterrupt:
+        logging.warning("Run interrupted by Ctrl+C")
+        raise SystemExit(130) from None
     except (RuntimeError, OSError, ValueError) as error:
         logging.error("%s", error)
         raise SystemExit(1) from error
+    except Exception:
+        logging.exception("Unexpected error")
+        raise SystemExit(1)
