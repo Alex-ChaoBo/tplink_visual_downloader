@@ -11,6 +11,37 @@ from main import collect, dates, select_screen, requested_cameras, queue_capacit
 
 class DownloadTests(unittest.TestCase):
     @unittest.skipUnless(__import__("sys").platform == "win32", "Windows client")
+    def test_camera_autoplay_paused_before_device_refresh(self):
+        from client import Client
+        client = Client.__new__(Client)
+        devices, row, play = Mock(), Mock(), Mock()
+        devices.children.return_value = [row]
+        row.window_text.return_value = "cam"
+        play.get_toggle_state.side_effect = [0, 1, 1, 1, 0, 0]
+        def lookup(name, optional):
+            if name == "btnPlay":
+                return play
+            if row.click_input.called:
+                play.click_input.assert_called_once()
+            return devices
+        client.control = lookup
+        with patch("client.time.sleep"):
+            client.pause_playback()
+            play.click_input.assert_not_called()
+            client.open_camera("cam")
+        row.click_input.assert_called_once()
+        play.click_input.assert_called_once()
+
+    @unittest.skipUnless(__import__("sys").platform == "win32", "Windows client")
+    def test_manual_pause_during_check_does_not_restart(self):
+        from client import Client
+        client = Client.__new__(Client)
+        client._play_button = Mock()
+        client._play_button.get_toggle_state.side_effect = [1, 0]
+        client.pause_playback()
+        client._play_button.click_input.assert_not_called()
+
+    @unittest.skipUnless(__import__("sys").platform == "win32", "Windows client")
     def test_partial_grid_only_defers_unchecked(self):
         import numpy as np
         from client import Client

@@ -94,6 +94,7 @@ class Client:
         self._grid_tree = None
         self._selection_label = None
         self.window.set_focus()
+        self._play_button = None
         self.pause_playback()
         if self.control("btnComplete", optional=True):
             self.control("btnComplete").click_input()
@@ -106,20 +107,31 @@ class Client:
         actual = tuple(int(self.control(key).get_value()) for key in ("etYear", "etMonth", "etDay"))
         if actual != (day.year, day.month, day.day):
             raise RuntimeError(f"Date was not accepted: {actual}")
+        logging.info("Date confirmed: %s; selecting camera %s", day, camera)
         self.open_camera(camera)
+        logging.info("Camera confirmed; checking playback before cloud tab lookup")
+        self.pause_playback()
         cloud = self.wait_control("btnCloudRecord", 10)
         if not cloud.is_selected():
             cloud.click_input()
+        logging.info("Cloud tab ready; checking autoplay before edit lookup")
         switched = time.monotonic()
         deadline = switched + 25
         empty_since = None
         while time.monotonic() < deadline:
+            self.pause_playback()
+            if time.monotonic() - switched < 2:
+                time.sleep(0.25)
+                continue
+            logging.info("Locating Edit and cloud grid (%.1fs since tab ready)", time.monotonic()-switched)
             edit = self.control("btnBatchEdit", optional=True)
             tree = self.control("cloudStorageTreeView", optional=True)
-            if edit and edit.is_enabled() and tree and time.monotonic() - switched >= 2:
+            if edit and edit.is_enabled() and tree:
+                self.pause_playback()
                 logging.info("Clicking Edit")
                 edit.click_input()
                 break
+            logging.info("Edit not ready; checking for empty recording list")
             if self.cloud_empty():
                 empty_since = empty_since or time.monotonic()
                 if time.monotonic() - empty_since >= 4:
@@ -150,25 +162,46 @@ class Client:
         return True
 
     def pause_playback(self):
-        play = self.control("btnPlay", optional=True)
-        if play is None or not play.is_enabled():
+        play = getattr(self, "_play_button", None)
+        for attempt in range(2):
+            try:
+                if play is None or not play.is_visible():
+                    play = self.control("btnPlay", optional=True)
+                    self._play_button = play
+                if play is None or not play.is_enabled():
+                    return
+                state = play.get_toggle_state()
+                break
+            except NoPatternInterfaceError:
+                logging.warning("Playback toggle unavailable; skipping blind click")
+                return
+            except (COMError, RuntimeError, OSError):
+                self._play_button = play = None
+                if attempt:
+                    raise
+        if state != 1:
             return
-        try:
-            state = play.get_toggle_state()
-        except NoPatternInterfaceError:
-            logging.warning("Playback control did not expose a toggle state")
+        logging.info("Active playback detected; pausing")
+        if play.get_toggle_state() != 1:
             return
-        if state == 1:
-            play.click_input()
-            if self.control("btnPlay").get_toggle_state() != 0:
-                raise RuntimeError("Could not confirm that playback paused.")
-            logging.info("Paused active playback")
+        play.click_input()
+        for _ in range(15):
+            try:
+                if play.get_toggle_state() == 0:
+                    logging.info("Paused active playback")
+                    return
+            except (COMError, RuntimeError, OSError):
+                self._play_button = play = self.control("btnPlay")
+            time.sleep(0.1)
+        raise RuntimeError("Could not confirm that playback paused.")
 
     def open_camera(self, camera):
         deadline = time.monotonic() + 12
         next_click = 0
         attempts = 0
         while time.monotonic() < deadline:
+            if attempts:
+                self.pause_playback()
             devices = self.control("deviceListWidget", optional=True)
             rows = [] if devices is None else [
                 row for row in devices.children() if row.window_text() == camera
@@ -180,7 +213,11 @@ class Client:
                 if attempts and self.camera_is_selected(row):
                     return
                 if attempts < 3 and time.monotonic() >= next_click:
+                    logging.info("Clicking camera %s (attempt %d)", camera, attempts+1)
                     row.click_input()
+                    time.sleep(0.15)
+                    logging.info("Camera clicked; checking autoplay before refreshing device list")
+                    self.pause_playback()
                     attempts += 1
                     next_click = time.monotonic() + 2
             time.sleep(0.2)
