@@ -91,6 +91,7 @@ class DownloadTests(unittest.TestCase):
         from client import Client
         client = Mock()
         client.selected.return_value = 15
+        client.click_download = lambda: Client.click_download(client)
         with patch("client.Desktop"), patch("client.win32gui.GetForegroundWindow", return_value=client.window.handle):
             with self.assertRaisesRegex(RuntimeError, "covered"):
                 Client.submit(client, 15)

@@ -38,6 +38,10 @@ class Vision:
                 self.cache = sqlite3.connect(cache, timeout=0.2)
                 self.cache.execute("CREATE TABLE IF NOT EXISTS labels "
                                    "(digest BLOB PRIMARY KEY, stamp TEXT, duration INTEGER)")
+                self.cache.execute("CREATE TABLE IF NOT EXISTS time_digits_v2 ("
+                                   "glyph BLOB, digit TEXT, stamp TEXT, PRIMARY KEY(glyph,digit,stamp))")
+                for glyph, digit, stamp in self.cache.execute("SELECT * FROM time_digits_v2"):
+                    self.templates.setdefault(glyph, {}).setdefault(digit, set()).add(stamp)
             except (OSError, sqlite3.Error) as exc:
                 logging.warning("OCR disk cache disabled: %s", exc)
                 self.cache = None
@@ -62,7 +66,8 @@ class Vision:
         pieces = [binary[:, round(x*scale):round((x+7)*scale)] for x in (0, 7, 17, 24, 34, 41)]
         if any(np.count_nonzero(piece) < 6 * scale for piece in pieces):
             return ()
-        return tuple((scale, piece.shape, piece.tobytes()) for piece in pieces)
+        return tuple(hashlib.sha256(str((scale, piece.shape)).encode()+piece.tobytes()).digest()
+                     for piece in pieces)
 
     def template_time(self, glyphs):
         if not glyphs:
@@ -79,8 +84,14 @@ class Vision:
     def learn(self, glyphs, stamp):
         for key, digit in zip(glyphs, stamp.replace(":", "")):
             samples = self.templates.setdefault(key, {}).setdefault(digit, set())
-            if len(samples) < 2:
+            if len(samples) < 2 and stamp not in samples:
                 samples.add(stamp)
+                if getattr(self, "cache", None) and isinstance(key, bytes):
+                    try:
+                        self.cache.execute("INSERT OR IGNORE INTO time_digits_v2 VALUES (?,?,?)",
+                                           (key, digit, stamp))
+                    except sqlite3.Error as exc:
+                        logging.warning("Skipping digit cache update: %s", exc)
 
     def recognize_card(self, patch, scale, offset=0):
         # The two labels are on separate lines. Recognize them independently to

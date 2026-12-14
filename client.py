@@ -272,7 +272,7 @@ class Client:
                     mouse.release(coords=(x, rect.top + 1))
             else:
                 mouse.scroll(coords=(rect.mid_point().x, rect.mid_point().y), wheel_dist=20)
-            mouse.move(coords=(logo.x, logo.y))
+            self.park_pointer()
             time.sleep(0.5)
             _, _, scroll = self.frame()
             if scroll is None or scroll > 0:
@@ -850,10 +850,7 @@ class Client:
             if self.control("btnDownloading", optional=True) is not None:
                 self.close_center()
 
-    def submit(self, expected):
-        if not 1 <= expected <= 50 or self.selected() != expected:
-            raise RuntimeError("Selection mismatch. Download was stopped.")
-        started = time.monotonic()
+    def click_download(self):
         button = self.control("btnDownloadRecord")
         point = button.rectangle().mid_point()
         # Hit-test the actual button instead of enumerating all popup descendants.
@@ -862,8 +859,13 @@ class Client:
                 or hit.element_info.automation_id != button.element_info.automation_id
                 or hit.process_id() != self.window.process_id()):
             raise RuntimeError("Download button covered or client not foreground. Submission stopped.")
-        logging.info("Download button ready: lookup=%.2fs", time.monotonic()-started)
         button.click_input()
+
+    def submit(self, expected):
+        if not 1 <= expected <= 50 or self.selected() != expected:
+            raise RuntimeError("Selection mismatch. Download was stopped.")
+        started = time.monotonic()
+        self.click_download()
         logging.info("Download clicked; confirming selection reset and checking for queue limit")
         clicked = time.monotonic()
         deadline = clicked + 3
@@ -872,7 +874,7 @@ class Client:
                 logging.info("Submission confirmed: button=%.2fs reset=%.2fs",
                              clicked - started, time.monotonic() - clicked)
                 return
-            if time.monotonic() - clicked >= 0.4:
+            if time.monotonic() - clicked >= getattr(self, "dialog_delay", 0.4):
                 if self.dismiss_queue_limit():
                     raise QueueLimitError("Client reported the download queue limit.")
                 if time.monotonic() >= deadline:

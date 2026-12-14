@@ -932,8 +932,8 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
             raise stage_error
 
 
-VERSION = "1.5.0"
-RUNTIME_FILES = ("main.py", "client.py", "download.py", "exports.py", "progress.py", "vision.py", "verify.py")
+VERSION = "2.0.0-beta.1"
+RUNTIME_FILES = ("visual_mode.py", "main.py", "client.py", "download.py", "exports.py", "progress.py", "vision.py", "verify.py")
 
 
 def version_label(root=None):
@@ -997,19 +997,29 @@ def main():
         return
     if os.name != "nt":
         parser.error("This command requires a Windows interactive desktop")
-    from client import Client
+    visual = config.get("visual_mode", True)
+    if visual:
+        from visual_mode import VisualClient as Client
+        logging.info("Visual v2 enabled")
+    else:
+        from client import Client
     with desktop_lock(database), Ledger(database) as ledger:
         client = Client(config["client_path"], debug)
-        client.dump()
-        if args.command == "observe":
-            client.window.set_focus()
-            _, cards, scroll = client.observe()
-            print(json.dumps({"dpi": client.dpi, "scroll": scroll, "cards": [
-                {"time": card.stamp, "duration": card.duration, "checked": card.checked}
-                for card in cards]}, ensure_ascii=False))
-        else:
-            run(args, config, ledger, client)
-            logging.info("Run finished")
+        try:
+            if not visual or args.command == "observe":
+                client.dump()
+            if args.command == "observe":
+                client.window.set_focus()
+                _, cards, scroll = client.observe()
+                print(json.dumps({"dpi": client.dpi, "scroll": scroll, "cards": [
+                    {"time": card.stamp, "duration": card.duration, "checked": card.checked}
+                    for card in cards]}, ensure_ascii=False))
+            else:
+                run(args, config, ledger, client)
+                logging.info("Run finished")
+        finally:
+            if visual:
+                client.close()
 
 
 if __name__ == "__main__":
