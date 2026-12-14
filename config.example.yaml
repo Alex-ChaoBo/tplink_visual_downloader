@@ -4,6 +4,10 @@ database: state/downloads.sqlite3
 debug_directory: debug
 visual_mode: true
 hybrid_mode: true
+overlay_enabled: true
+overlay_opacity: 0.85
+overlay_position: top_left
+overlay_refresh_ms: 500
 timeout_seconds: 600
 retry_limit: 3
 refill_size: 12

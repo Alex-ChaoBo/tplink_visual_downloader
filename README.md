@@ -1,5 +1,30 @@
 # TP-LINK 物联云录像下载器
 
+## v2.3 进度悬浮窗
+
+更新时请一并复制 overlay.py、main.py、client.py。保留自己的 config.yaml 和 run.ps1，原命令不变。
+run、retry 和执行补下载时默认开启，模拟运行也能预览。仅查询报告或 observe 不显示。
+
+面板跟随前台客户端，在回放左上方显示。切换到其他窗口、最小化或空间不足时自动隐藏。
+面板不接收鼠标点击。阶段计时达到 30 秒变黄、60 秒变橙，异常退出时短暂显示红色提示。
+这些颜色仅提示停留时间，不会触发重试。具体错误见 state/logs。
+
+进度条表示当前摄像头的扫描比例。队列和失败数来自程序最近一次读取，可能滞后，
+面板不会额外打开下载中心。提交数包含重试提交，速度按本次运行时间计算。最终下载结果以 report 为准。
+
+可选配置（旧配置缺省时自动使用下列值）
+
+```yaml
+overlay_enabled: true
+overlay_opacity: 0.85
+overlay_position: top_left
+overlay_refresh_ms: 500
+```
+
+目前仅支持 top_left。若桌面布局不适合，可将 overlay_enabled 改为 false。
+Windows 桌面测试可在 PowerShell 设置 $env:TPLINK_OVERLAY_TEST='1' 后运行 python -m unittest test_overlay。
+另设 $env:TPLINK_OVERLAY_CLIENT='1' 可指定已打开的物联客户端作为测试窗口。
+
 ## v2.2 下载报告与补下载
 
 在项目目录运行，未激活环境时用 `.\.venv\Scripts\python.exe` 替代 python。更新时包含新增的 report.py。查询不要求打开物联客户端。

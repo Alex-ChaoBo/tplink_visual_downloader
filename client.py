@@ -1,4 +1,5 @@
 import ctypes
+import overlay
 from dataclasses import replace
 from _ctypes import COMError
 import logging
@@ -92,6 +93,7 @@ class Client:
         return names
 
     def open_day(self, day, camera):
+        overlay.update("打开云录像")
         self._grid_tree = None
         self._grid_geometry = None
         self._observed = None
@@ -165,6 +167,7 @@ class Client:
         return True
 
     def pause_playback(self):
+        overlay.update("检查回放状态")
         play = getattr(self, "_play_button", None)
         for attempt in range(2):
             try:
@@ -199,6 +202,7 @@ class Client:
         raise RuntimeError("Could not confirm that playback paused.")
 
     def open_camera(self, camera):
+        overlay.update("切换摄像头")
         deadline = time.monotonic() + 12
         next_click = 0
         attempts = 0
@@ -440,6 +444,7 @@ class Client:
         return groups[0] if len(groups) == 1 else None
 
     def observe(self, strict=False, *, retries=2, clearing=False):
+        overlay.update("截取录像列表")
         logging.info("Capturing the cloud recording grid")
         rect, image, scroll = self.frame()
         if not image.any():
@@ -450,6 +455,8 @@ class Client:
                 f"and foreground client before resuming. Screenshot: {path}"
             )
         start = time.monotonic()
+        if overlay.enabled():
+            overlay.update("识别录像时间", grid=rect.top-win32gui.GetWindowRect(self.window.handle)[1])
         logging.info("Running card OCR on %dx%d pixels (DPI=%d, scroll=%s)",
                      image.shape[1], image.shape[0], self.dpi, scroll)
         cards, uncertain = self.vision.read(image, self.dpi, at_bottom=scroll in (-1, 100),
@@ -606,6 +613,7 @@ class Client:
         return True
 
     def wait_desktop(self, timeout):
+        overlay.update("等待桌面恢复")
         # Probe at the current pointer position without clicking or unlocking.
         started = time.monotonic()
         deadline = started + timeout
@@ -698,6 +706,7 @@ class Client:
         self.scroll_grid(rect, 40)
 
     def scroll_grid(self, rect, distance):
+        overlay.update("滚动录像列表")
         mouse.move(coords=(rect.mid_point().x, rect.mid_point().y))
         # Qt maps a full wheel notch to several rows. A third of a notch
         # leaves enough overlap even when an hour group ends mid-screen.
@@ -821,6 +830,7 @@ class Client:
         return [text.strip() for text, score in results if score >= 0.95]
 
     def retry_owned(self, clips, record_attempt):
+        overlay.update("重试失败下载")
         # "Retry all" is safe only if every failed row belongs to this exact set.
         from exports import normalized
         expected = {f"{normalized(c.camera)}_{c.start:%Y%m%d%H%M%S}-" for c in clips}

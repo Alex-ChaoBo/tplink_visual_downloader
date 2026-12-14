@@ -1,4 +1,5 @@
 import argparse
+import overlay
 import hashlib
 import json
 import logging
@@ -43,7 +44,9 @@ class QueueReader:
 
 def queue_read(client, ledger):
     reader = getattr(ledger, "queue_reader", None)
-    return reader.read() if reader else client.counters()
+    counts = reader.read() if reader else client.counters()
+    overlay.update(active=counts[0], failed=counts[2])
+    return counts
 
 
 def refill_target(active):
@@ -69,13 +72,16 @@ def select_screen(client, rect, pairs, pending, selected, limit, scroll, first_s
         if complete_hour and 1 < len(eligible) == len(group) <= remaining:
             expected = len(selected) + len(eligible)
             hour = int(group[0][1].stamp[:2])
+            overlay.update("勾选整小时", target=limit, selected=len(selected))
             if client.select_group(rect, [card for _, card in eligible], expected, hour):
                 selected.extend(clip for clip, _ in eligible)
+                overlay.update(selected=len(selected))
                 continue
         targets = eligible[:remaining]
         for offset in range(0, len(targets), 8):
             chunk = targets[offset:offset + 8]
             expected = len(selected) + len(chunk)
+            overlay.update("勾选录像", selected=len(selected), target=limit, note=f"当前片段 {chunk[0][1].stamp}")
             logging.info("Selecting %d clips from %s (%d/%d)", len(chunk), chunk[0][1].stamp,
                          expected, limit)
             if (len(chunk) > 1 and hasattr(client, "select_cards")
@@ -91,8 +97,10 @@ def select_screen(client, rect, pairs, pending, selected, limit, scroll, first_s
                             logging.warning("Deferring unstable checkbox %s until rescan", card.stamp)
                         raise
                     selected.append(clip)
+                    overlay.update(selected=len(selected))
                 continue
             selected.extend(clip for clip, card in chunk)
+            overlay.update(selected=len(selected))
 
 
 @contextmanager
@@ -220,6 +228,7 @@ def restore_frame(client, progress, index):
 
 def collect(client, ledger, root, day, camera, limit, retry_limit, dry_run, only_failed,
             excluded=(), *, resume_after=(), wait_for_anchors=False):
+    overlay.update("定位录像列表", selected=0, target=limit)
     if wait_for_anchors:
         logging.info("Locating the last submitted clips on the current screen before selecting")
     frame, found = find_resume_frame(
@@ -249,6 +258,7 @@ def collect(client, ledger, root, day, camera, limit, retry_limit, dry_run, only
     selected = []
     previous = set()
     no_progress = 0
+    overlay.update("索引已有文件")
     logging.info("Scanning existing exports for %s", day)
     candidates = ledger.monitor.current() if ledger.monitor else Index(exports_for_day(root, day))
     logging.info("Found %d existing file(s) for %s", len(candidates), day)
@@ -284,6 +294,7 @@ def collect(client, ledger, root, day, camera, limit, retry_limit, dry_run, only
         if progress:
             progress.scroll = scroll
             progress.seen.update(identities)
+            overlay.update("筛选录像", seen=len(progress.seen), total=progress.total)
         if not dry_run:
             with ledger.connection:
                 for clip in identities:
@@ -435,8 +446,9 @@ def settle_queue(client, ledger, root, pending, timeout):
             reader = getattr(ledger, "queue_reader", None)
             if reader:
                 first = reader.last is None
-                current = reader.read()
+                current = queue_read(client, ledger)
                 if current[0]:
+                    overlay.update("等待队列结束")
                     logging.info("Waiting for remaining downloads via queue badge")
                     time.sleep(2)
                     continue
@@ -447,6 +459,7 @@ def settle_queue(client, ledger, root, pending, timeout):
             else:
                 counters = client.counters()
             active, success, failures = counters
+            overlay.update("等待队列结束" if active else "核对落盘文件", active=active, failed=failures)
             logging.info("Queue counters: active=%d success=%d failed=%d", *counters)
             if not active:
                 idle = counters
@@ -577,7 +590,10 @@ def run(args, config, ledger, client):
     jobs = list(plan) if plan else [(day, cameras, False) for day in dates(args)]
     repair_attempted = set()
     for day, targets, rescan in jobs:
-        for camera in targets:
+        for position, camera in enumerate(targets, 1):
+            overlay.update("准备摄像头", camera=camera, day=str(day), index=f"{position}/{len(targets)}",
+                           seen=0, total=None, selected=0, target="–", submitted=0, grid=None,
+                           note="模拟运行" if args.dry_run else "准备对账" if rescan else "读取下载队列")
             client.individual_only = rescan
             client.deferred_stamps = set()
             if rescan:
@@ -622,6 +638,7 @@ def run(args, config, ledger, client):
                 finally:
                     try:
                         row = progress.summarize(error)
+                        overlay.update("摄像头对账", note=f"已核验 {row.get('verified', 0)} 条")
                     except OSError as exc:
                         progress.summarize(exc)
                         raise
@@ -669,6 +686,8 @@ def recover_failed_queue(client, ledger, root, day, camera, counts, timeout, rem
         if ledger.queue_reader:
             ledger.queue_reader.read_at = 0
         ledger.progress.submitted += len(clips)
+        overlay.update("已提交下载", added=len(clips), submitted=ledger.progress.submitted,
+                       selected=0, note=f"最近提交 {len(clips)} 条")
         if getattr(ledger.progress, "repair_attempted", None) is not None:
             ledger.progress.repair_attempted.update(clips)
 
@@ -809,6 +828,7 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
         if client.selected() != len(clips):
             raise SelectionMismatch("Count changed before submission. Download was stopped.")
         start = time.monotonic()
+        overlay.update("提交下载", selected=len(clips), active=before[0], failed=before[2])
         batch = ledger.start(clips, before)
         logging.info("Pre-submit timing: ledger/exports=%.2fs queue/count=%.2fs save=%.2fs",
                      checked_at-ready_at, start-checked_at, time.monotonic()-start)
@@ -847,6 +867,8 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
         if ledger.queue_reader:
             ledger.queue_reader.read_at = 0
         ledger.progress.submitted += len(clips)
+        overlay.update("已提交下载", added=len(clips), submitted=ledger.progress.submitted,
+                       selected=0, note=f"最近提交 {len(clips)} 条")
         if getattr(ledger.progress, "repair_attempted", None) is not None:
             ledger.progress.repair_attempted.update(clips)
         if args.command == "run":
@@ -899,6 +921,7 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
                         resume_after = discard_selection(client, resume_after, len(staged[0]))
                         staged = None
                         break
+                    overlay.update("等待队列空位")
                     time.sleep(3 if current[0] > 10 else 1)
                 else:
                     raise RuntimeError("Timed out waiting for refill capacity.")
@@ -951,8 +974,8 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
             raise stage_error
 
 
-VERSION = "2.2.0-beta.1"
-RUNTIME_FILES = ("report.py", "visual_mode.py", "main.py", "client.py", "download.py", "exports.py", "progress.py", "vision.py", "verify.py")
+VERSION = "2.3.0-beta.1"
+RUNTIME_FILES = ("overlay.py", "report.py", "visual_mode.py", "main.py", "client.py", "download.py", "exports.py", "progress.py", "vision.py", "verify.py")
 
 
 def version_label(root=None):
@@ -1049,7 +1072,8 @@ def main():
                     {"time": card.stamp, "duration": card.duration, "checked": card.checked}
                     for card in cards]}, ensure_ascii=False))
             else:
-                run(args, config, ledger, client)
+                with overlay.session(client.window.handle, config, VERSION):
+                    run(args, config, ledger, client)
                 logging.info("Run finished")
         finally:
             if visual:
