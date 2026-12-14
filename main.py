@@ -309,7 +309,9 @@ def collect(client, ledger, root, day, camera, limit, retry_limit, dry_run, only
                 dry_run and ledger.done(clip)
             ):
                 continue
-            if attempts and not only_failed and ledger.awaiting_export(clip):
+            if (attempts and not only_failed and ledger.awaiting_export(clip)
+                    and (getattr(progress, "repair_attempted", None) is None
+                         or clip in progress.repair_attempted)):
                 continue
             if attempts and progress and progress.reserved_failures and ledger.failed(clip):
                 logging.info("Keeping failed item reserved until the client queue is clear: %s", clip.start)
@@ -558,14 +560,22 @@ def run(args, config, ledger, client):
     ledger.retry_limit = config['retry_limit']
     storage_wait = config.get("storage_retry_seconds", 45)
     root = retry_io(lambda: Path(config["download_root"]).resolve(strict=True), storage_wait)
-    cameras = requested_cameras(args.camera, client.cameras())
+    available = client.cameras()
+    plan = getattr(args, "repair_jobs", None)
+    if plan:
+        unknown = {name for _, names, _ in plan for name in names if name not in available}
+        if unknown:
+            raise RuntimeError(f"Unknown cameras in repair plan: {sorted(unknown)}")
+    else:
+        cameras = requested_cameras(args.camera, available)
     remaining = args.limit
     reports = ledger.path.parent / "reports"
     reports.mkdir(exist_ok=True)
     report = reports / f"{datetime.now():%Y%m%d-%H%M%S-%f}-{os.getpid()}.jsonl"
     logging.info("Camera reports: %s", report)
     skipped = []
-    jobs = [(day, cameras, False) for day in dates(args)]
+    jobs = list(plan) if plan else [(day, cameras, False) for day in dates(args)]
+    repair_attempted = set()
     for day, targets, rescan in jobs:
         for camera in targets:
             client.individual_only = rescan
@@ -577,7 +587,8 @@ def run(args, config, ledger, client):
                 if remaining is not None and remaining <= 0:
                     break
                 progress = ledger.progress = Progress(ledger, day, camera, report)
-                progress.full_scan = rescan
+                progress.full_scan = rescan or bool(plan)
+                progress.repair_attempted = repair_attempted if plan else None
                 error = None
                 try:
                     for attempt in range(3):
@@ -658,6 +669,8 @@ def recover_failed_queue(client, ledger, root, day, camera, counts, timeout, rem
         if ledger.queue_reader:
             ledger.queue_reader.read_at = 0
         ledger.progress.submitted += len(clips)
+        if getattr(ledger.progress, "repair_attempted", None) is not None:
+            ledger.progress.repair_attempted.update(clips)
 
     if not client.retry_owned(clips, record):
         return 0
@@ -834,6 +847,8 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
         if ledger.queue_reader:
             ledger.queue_reader.read_at = 0
         ledger.progress.submitted += len(clips)
+        if getattr(ledger.progress, "repair_attempted", None) is not None:
+            ledger.progress.repair_attempted.update(clips)
         if args.command == "run":
             ledger.progress.save(clips[-1])
             resume_after = clips
@@ -936,8 +951,8 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
             raise stage_error
 
 
-VERSION = "2.1.0-beta.1"
-RUNTIME_FILES = ("visual_mode.py", "main.py", "client.py", "download.py", "exports.py", "progress.py", "vision.py", "verify.py")
+VERSION = "2.2.0-beta.1"
+RUNTIME_FILES = ("report.py", "visual_mode.py", "main.py", "client.py", "download.py", "exports.py", "progress.py", "vision.py", "verify.py")
 
 
 def version_label(root=None):
@@ -958,12 +973,17 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("observe", help="Read the current cloud edit screen without clicking")
     commands.add_parser("status")
-    for name in ("run", "retry"):
+    for name in ("run", "retry", "report"):
         command = commands.add_parser(name)
         for flag in ("--date", "--start-date", "--end-date"):
             command.add_argument(flag, type=date.fromisoformat)
         command.add_argument("--camera", default="all")
         command.add_argument("--limit", type=int, help="Cap total submissions during a test")
+        if name == "report":
+            command.add_argument("--csv", type=Path)
+            command.add_argument("--incomplete", "--incomplete-only", action="store_true")
+            command.add_argument("--db-only", action="store_true")
+            command.add_argument("--repair", action="store_true")
         mode = command.add_mutually_exclusive_group()
         mode.add_argument("--dry-run", action="store_true", default=True)
         mode.add_argument("--execute", action="store_false", dest="dry_run")
@@ -978,7 +998,7 @@ def main():
     debug = base / config["debug_directory"]
     texts = [logging.StreamHandler()]
     session_log = None
-    if args.command in ("run", "retry"):
+    if args.command in ("run", "retry") or (args.command == "report" and args.repair and not args.dry_run):
         log_directory = database.parent / "logs"
         log_directory.mkdir(parents=True, exist_ok=True)
         started = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
@@ -991,6 +1011,12 @@ def main():
         logging.info("本次日志文件 %s", session_log)
         logging.info("Run options: command=%s date=%s start_date=%s end_date=%s camera=%s dry_run=%s limit=%s",
                      args.command, args.date, args.start_date, args.end_date, args.camera, args.dry_run, args.limit)
+    if args.command == "report":
+        from report import report
+        args.repair_jobs = report(args, database, (base / config["download_root"]))
+        if not args.repair_jobs:
+            return
+        args.command = "run"
     if args.command == "status":
         with Ledger(database) as ledger:
             rows = ledger.connection.execute(

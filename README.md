@@ -1,5 +1,24 @@
 # TP-LINK 物联云录像下载器
 
+## v2.2 下载报告与补下载
+
+在项目目录运行，未激活环境时用 `.\.venv\Scripts\python.exe` 替代 python。更新时包含新增的 report.py。查询不要求打开物联客户端。
+
+```powershell
+python main.py report
+python main.py report --date 2026-12-11 --camera '盖1,盖2'
+python main.py report --start-date 2026-12-06 --end-date 2026-12-11 --incomplete
+python main.py report --db-only
+python main.py report --csv .\report.csv
+python main.py report --date 2026-12-11 --repair
+python main.py report --date 2026-12-11 --repair --execute
+```
+
+- 默认读取已有数据库和同目录 reports 下每台摄像头每天最新一条有效审计记录，按录像文件名日期递归扫描下载目录两次。只统计已有任务，未运行过的日期和摄像头不会凭空列出。云端总数来自历史报告，不实时访问云端。
+- 本地为非空、两次大小稳定且文件名匹配的 MP4 数量，包含可能重复的文件。已核验按登记片段一对一匹配，优先精确开始时间，允许唯一的 ±2 秒候选。未登记为云端总数减去数据库登记数。剩余为云端总数减已核验。出现未知或冲突时不计入总完成率。全部核验且最新审计明确确认完成，才显示完成。
+- 查询不改数据库或录像。`--db-only` 略过磁盘检查，适合慢速共享盘。`--csv` 输出 UTF-8 BOM 文件，不覆盖同名文件。报告和 CSV 反映本次操作开始前的状态。
+- `--repair` 预览未完成任务，含总数未知的历史任务。增加 `--execute` 才打开客户端操作，按实际日期与摄像头组合重新扫描，不会将所有日期和所有摄像头交叉组合。建议指定日期，可用 `--limit 20` 限制总提交数。仍遵守重试上限和歧义保护，无法确认的文件不会被替换。结束后再运行 report 核对。
+
 ## 混合版 v2.1.0-beta.1
 
 旧配置默认启用混合模式。更新项目中的全部 Python 文件，保留原有 config.yaml、run.ps1、.venv 和 state 目录。使用原命令即可。

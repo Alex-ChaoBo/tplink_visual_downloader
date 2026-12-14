@@ -43,7 +43,8 @@ def retry_io(action, timeout=45):
 def scan(root, day):
     # DirEntry reuses the Windows directory listing's file sizes, avoiding a
     # separate SMB stat round trip per video. Propagate all listing failures.
-    marker = f"_{day:%Y%m%d}"
+    days = day if isinstance(day, set) else {day}
+    markers = {d.strftime("%Y%m%d") for d in days}
     sizes = {}
     folders = [root]
     while folders:
@@ -52,7 +53,8 @@ def scan(root, day):
                 if entry.is_dir(follow_symlinks=False):
                     if not getattr(entry, "is_junction", lambda: False)():
                         folders.append(entry.path)
-                elif (marker in entry.name and entry.name.lower().endswith(".mp4")
+                elif (entry.name.lower().endswith(".mp4") and (match := NAME.fullmatch(entry.name))
+                      and match[2][:8] in markers
                       and entry.is_file(follow_symlinks=False)):
                     sizes[Path(entry.path)] = entry.stat(follow_symlinks=False).st_size
     return sizes

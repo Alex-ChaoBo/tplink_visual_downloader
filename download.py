@@ -266,6 +266,10 @@ class Ledger:
         return False
 
     def resolve(self, root, clip, candidates):
+        return self.resolve_on(self.connection, root, clip, candidates)
+
+    @staticmethod
+    def resolve_on(connection, root, clip, candidates):
         # Reserve exact matches for their real owner before any fuzzy assignment.
         # A file must be unique in both directions, including across batches.
         matches = export_candidates(clip, candidates)
@@ -274,7 +278,7 @@ class Ledger:
         for path in matches:
             start = export_times(path, clip)[0]
             lower, upper = (start + timedelta(seconds=i) for i in (-2, 2))
-            neighbors = self.connection.execute(
+            neighbors = connection.execute(
                 """SELECT start_time,end_time FROM recordings WHERE date=? AND camera_id=?
                    AND start_time BETWEEN ? AND ? AND (start_time,end_time)<>(?,?)""",
                 (*clip.key[:2], lower.isoformat(), upper.isoformat(), *clip.key[2:])).fetchall()
@@ -283,7 +287,7 @@ class Ledger:
                 continue
             if exact_owner or (neighbors and start != clip.start):
                 conflict = True
-            owner = self.connection.execute(
+            owner = connection.execute(
                 """SELECT 1 FROM recordings WHERE local_path=? AND verification_status='passed'
                    AND (date,camera_id,start_time,end_time)<>(?,?,?,?) LIMIT 1""",
                 (str(path.relative_to(root)), *clip.key)).fetchone()
