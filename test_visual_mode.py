@@ -36,7 +36,89 @@ class VisualTests(unittest.TestCase):
         self.addCleanup(client.patterns.db.close)
         client.worker.read.return_value = 1
         with patch("visual_mode.capture", return_value=np.zeros((32,32,3), dtype=np.uint8)):
-            self.assertIsNone(VisualClient.read_number(client, "badge"))
+            self.assertIsNone(VisualClient.visual_number(client, "badge"))
+
+    def test_slow_result_discarded_on_visual_hit(self):
+        from visual_mode import ReadWorker
+        worker = ReadWorker(1)
+        worker.process = Mock()
+        worker.pipe = Mock()
+        worker.pipe.poll.return_value = False
+        self.assertEqual(worker.read("selected", lambda: 0), 0)
+        self.assertIsNone(worker.process)
+        worker.pipe.recv.assert_not_called()
+
+    def test_slow_unknown_keeps_waiting_for_real_result(self):
+        from visual_mode import ReadWorker
+        worker = ReadWorker(1)
+        worker.process = Mock()
+        worker.pipe = Mock()
+        worker.pipe.poll.side_effect = [False, True]
+        worker.pipe.recv.return_value = (17, None)
+        self.assertEqual(worker.read("badge", lambda: None), 17)
+
+    def test_fast_counter_skips_capture(self):
+        from visual_mode import VisualClient
+        client = VisualClient.__new__(VisualClient)
+        client.valid = lambda: True
+        client.hybrid = True
+        client.cooldown = {}
+        client.layout = {"selected": (1,2,3,4)}
+        client.samples = {"selected": 5}
+        client.worker = Mock()
+        client.worker.read.return_value = 15
+        with patch("visual_mode.capture") as capture:
+            self.assertEqual(client.selected(), 15)
+            capture.assert_not_called()
+
+    def test_end_badge_conflict_forces_full_check(self):
+        import numpy as np
+        from visual_mode import VisualClient, Templates
+        client = VisualClient.__new__(VisualClient)
+        client.valid = lambda: True
+        client.hybrid = True
+        client.dpi = 96
+        client.patterns = Templates(":memory:")
+        self.addCleanup(client.patterns.db.close)
+        client.cooldown = {}
+        client.layout = {"badge": (0,0,32,32)}
+        client.samples = {"badge": 4}
+        client.worker = Mock()
+        client.worker.read.return_value = 1
+        with patch("visual_mode.capture", return_value=np.zeros((32,32,3), np.uint8)):
+            self.assertIsNone(client.badge())
+        self.assertIn("badge", client.cooldown)
+
+    def test_batch_deduplicates_and_maps_lines(self):
+        import numpy as np
+        from vision import Vision
+        vision = Vision.__new__(Vision)
+        vision.ocr = Mock()
+        vision.batch_ocr = True
+        vision.ocr.text_rec.return_value = ([("15s ..", .95), ("08:01:23", .98)], 0)
+        vision.cache = None
+        vision.labels = {}
+        vision.durations = {}
+        vision.templates = {}
+        patch_image = np.zeros((35, 113, 3), np.uint8)
+        vision.prepare_lines([patch_image, patch_image], 1)
+        self.assertEqual(vision.recognize_card(patch_image, 1), ("08:01:23", 15))
+        vision.ocr.text_rec.assert_called_once()
+        self.assertEqual(len(vision.ocr.text_rec.call_args.args[0]), 2)
+
+    def test_background_badge_uses_fresh_worker_not_stale_label(self):
+        from visual_mode import VisualClient
+        client = VisualClient.__new__(VisualClient)
+        client.hybrid = True
+        client.layout = {"badge": (0,0,32,32)}
+        client.valid = lambda: False
+        client.worker = Mock()
+        client.worker.read.return_value = 0
+        client._badge_label = Mock()
+        client._badge_label.window_text.return_value = "1"
+        self.assertEqual(client.badge(), 0)
+        client.worker.read.assert_called_once_with("badge")
+        client._badge_label.window_text.assert_not_called()
 
     def test_worker_timeout(self):
         from visual_mode import ReadWorker, SelectionMismatch

@@ -15,6 +15,10 @@ class SelectionMismatch(RuntimeError):
     """A click has not produced the expected selection state."""
 
 
+class NotClicked(SelectionMismatch):
+    """Submission was cancelled before sending any mouse input."""
+
+
 @dataclass(frozen=True)
 class Clip:
     camera: str

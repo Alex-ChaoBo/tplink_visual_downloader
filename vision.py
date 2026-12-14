@@ -93,12 +93,46 @@ class Vision:
                     except sqlite3.Error as exc:
                         logging.warning("Skipping digit cache update: %s", exc)
 
+    @staticmethod
+    def line_key(line):
+        return line.shape, line.tobytes()
+
+    def prepare_lines(self, patches, scale):
+        self.line_results = {}
+        lines = {}
+        for patch in patches:
+            digest = hashlib.sha256(str((scale, patch.shape)).encode()+patch.tobytes()).digest()
+            if digest in self.labels:
+                continue
+            if self.cache:
+                try:
+                    if self.cache.execute("SELECT 1 FROM labels WHERE digest=?", (digest,)).fetchone():
+                        continue
+                except sqlite3.Error:
+                    return
+            split = round(17*scale)
+            duration = patch[:split, :round(62*scale)]
+            stamp = patch[split:, :round(49*scale)]
+            if not duration.size or not stamp.size:
+                continue
+            if (scale, duration.shape, duration.tobytes()) not in self.durations:
+                lines[self.line_key(duration)] = duration
+            if not self.template_time(self.glyphs(stamp, scale)):
+                lines[self.line_key(stamp)] = stamp
+        if lines:
+            crops = [cv2.resize(line, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+                     for line in lines.values()]
+            results, _ = self.ocr.text_rec(crops)
+            if len(results) == len(lines):
+                self.line_results = dict(zip(lines, results))
+                logging.info("Batch OCR: %d distinct text lines", len(lines))
+
     def recognize_card(self, patch, scale, offset=0):
         # The two labels are on separate lines. Recognize them independently to
         # avoid the detector joining neighboring lines in low-contrast cards.
         split = round((17 + offset) * scale)
         duration = patch[:split, :round(62 * scale)]
-        timestamp = patch[split:, :round(63 * scale)]
+        timestamp = patch[split:, :round((49 if getattr(self, "batch_ocr", False) else 63) * scale)]
         if not duration.size or not timestamp.size:
             return "", 0
         glyphs = self.glyphs(timestamp, scale) if offset == 0 else ()
@@ -109,9 +143,12 @@ class Vision:
         length = self.durations.get(length_key)
         lines = ([] if length else [duration]) + ([] if stamp else [timestamp])
         if lines:
-            crops = [cv2.resize(line, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
-                     for line in lines]
-            results, _ = self.ocr.text_rec(crops)
+            cache = getattr(self, "line_results", {})
+            results = [cache.get(self.line_key(line)) for line in lines]
+            if any(result is None for result in results):
+                crops = [cv2.resize(line, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+                         for line in lines]
+                results, _ = self.ocr.text_rec(crops)
             if not stamp:
                 text, score = results[-1]
                 match = re.match(STAMP + r"(?!\d)", text.strip())
@@ -122,6 +159,9 @@ class Vision:
                     self.learn(glyphs, stamp)
             if not length:
                 text, score = results[0]
+                # Dots next to the duration on TP-LINK thumbnails can join the OCR text.
+                if getattr(self, "batch_ocr", False):
+                    text = text.rstrip(" .")
                 length = self.duration(text) if score >= 0.72 else 0
                 if length and score >= 0.97 and len(self.durations) < 1024:
                     self.durations[length_key] = length
@@ -236,6 +276,7 @@ class Vision:
         uncertain = []
         self.unreadable_controls = []
         current_labels = {}
+        pending = []
         for left, top in sorted(origins, key=lambda p: (round(p[1] / 6), p[0])):
             control = origins[left, top]
             x, y, checked = control or (-1, -1, False)
@@ -250,6 +291,10 @@ class Vision:
             # Checkbox states still come from the new screenshot.
             key = (dpi, left, top, patch.shape, patch[:, :round(63*scale)].tobytes())
             cached = getattr(self, "previous_labels", {}).get(key)
+            pending.append((key, cached, patch, control, box, x, y, checked))
+        if getattr(self, "batch_ocr", False):
+            self.prepare_lines((p[2] for p in pending if not p[1]), scale)
+        for key, cached, patch, control, box, x, y, checked in pending:
             if cached:
                 self.cache_hits += 1
                 stamp, length = cached

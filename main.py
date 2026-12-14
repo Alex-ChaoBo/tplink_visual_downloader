@@ -9,7 +9,7 @@ from datetime import date, datetime, timedelta
 from itertools import groupby
 from pathlib import Path
 
-from download import Clip, Ledger, QueueLimitError, SelectionMismatch, exports_for_day
+from download import Clip, Ledger, NotClicked, QueueLimitError, SelectionMismatch, exports_for_day
 from exports import Index, Monitor, retry_io, scan
 from progress import Progress
 
@@ -803,6 +803,10 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
                      batch, len(clips), before[0], before[2])
         try:
             client.submit(len(clips))
+        except NotClicked:
+            ledger.reject(batch, clips)
+            logging.warning("Batch %d cancelled before click; returning %d clips to pending", batch, len(clips))
+            raise
         except QueueLimitError:
             time.sleep(1)
             actual = client.counters()
@@ -932,7 +936,7 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
             raise stage_error
 
 
-VERSION = "2.0.0-beta.1"
+VERSION = "2.1.0-beta.1"
 RUNTIME_FILES = ("visual_mode.py", "main.py", "client.py", "download.py", "exports.py", "progress.py", "vision.py", "verify.py")
 
 
@@ -1005,6 +1009,10 @@ def main():
         from client import Client
     with desktop_lock(database), Ledger(database) as ledger:
         client = Client(config["client_path"], debug)
+        if visual:
+            client.hybrid = config.get("hybrid_mode", True)
+            client.vision.batch_ocr = client.hybrid
+            logging.info("Hybrid counters and batch OCR: %s", client.hybrid)
         try:
             if not visual or args.command == "observe":
                 client.dump()

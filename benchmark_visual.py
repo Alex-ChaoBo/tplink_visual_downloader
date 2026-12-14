@@ -22,21 +22,21 @@ def main():
             ("badge", lambda: Client.badge(client), client.badge),
             ("grid", lambda: Client.frame(client)[2], lambda: client.frame()[2]),
         ):
-            samples = [[], []]
+            samples = [[], [], []]
             for i in range(8):
-                for j in (i%2, 1-i%2):
+                values = []
+                for j in ((i+k)%3 for k in range(3)):
+                    client.hybrid = j == 2
                     start = time.perf_counter()
-                    value = (legacy, visual)[j]()
+                    value = (legacy, visual, visual)[j]()
                     elapsed = (time.perf_counter()-start)*1000
                     if i >= 3:
                         samples[j].append(elapsed)
-                    if j == 0:
-                        reference = value
-                    else:
-                        measured = value
-                if reference != measured:
-                    raise RuntimeError(f"{name} changed: {reference} vs {measured}")
-            print(name, reference, "median ms (v1.5, v2)", [round(statistics.median(s), 2) for s in samples], flush=True)
+                    values.append(value)
+                if len(set(values)) != 1:
+                    raise RuntimeError(f"{name} changed: {values}")
+            print(name, values[0], "median ms (legacy, visual, hybrid)",
+                  [round(statistics.median(s), 2) for s in samples], flush=True)
     finally:
         client.close()
 

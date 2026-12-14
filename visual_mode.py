@@ -13,7 +13,7 @@ import win32ui
 import win32con
 
 from client import Client, Desktop
-from download import SelectionMismatch
+from download import NotClicked, SelectionMismatch
 
 
 def loading(image):
@@ -74,8 +74,10 @@ def reader(pipe, handle):
             if kind == "badge":
                 # Qt can detach the label while its old UIA wrapper still says "1".
                 proxy._badge_label = None
-                proxy._badge_widget = None
+                # Keep the stable parent only. Enumerate its current children each time.
                 value = proxy.badge()
+                if value in (None, 0, 1):
+                    proxy._badge_widget = None
             else:
                 value = proxy.selected()
             pipe.send((value, None))
@@ -96,7 +98,7 @@ class ReadWorker:
             self.process.join(1)
             self.process = None
 
-    def read(self, kind):
+    def read(self, kind, fallback=None):
         cold = self.process is None or not self.process.is_alive()
         if cold:
             self.close()
@@ -107,6 +109,12 @@ class ReadWorker:
             child.close()
         try:
             self.pipe.send(kind)
+            if fallback and not cold and not self.pipe.poll(0.1):
+                value = fallback()
+                if value is not None:
+                    # Discard the outstanding response; never reuse it for another read.
+                    self.close()
+                    return value
             if self.pipe.poll(12 if cold else 4):
                 value, error = self.pipe.recv()
                 if not error:
@@ -154,6 +162,9 @@ class VisualClient(Client):
         self.patterns = Templates(debug / "visual-v2.sqlite3")
         self.hwnd = self.window.handle
         self.worker = ReadWorker(self.hwnd)
+        self.hybrid = True
+        self.cooldown = {}
+        self.samples = {}
         self.layout = None
         self.button_key = None
 
@@ -178,6 +189,8 @@ class VisualClient(Client):
 
     def open_day(self, day, camera):
         self.layout = None
+        self.worker.close()
+        self.samples.clear()
         result = super().open_day(day, camera)
         if result:
             self.ready()
@@ -213,9 +226,12 @@ class VisualClient(Client):
             raise SelectionMismatch("Window changed; invalidating visual positions")
         return win32gui.GetForegroundWindow() == self.hwnd
 
-    def read_number(self, kind):
+    def visual_number(self, kind):
         if not self.valid():
-            return super().badge() if kind == 'badge' else super().selected()
+            if kind == "badge" and self.layout is not None:
+                logging.info("Background badge: reading live controls without screen cache")
+                return self.worker.read(kind)
+            return super().badge() if kind == "badge" else super().selected()
         region = self.layout[kind]
         key = self.patterns.key(kind, self.dpi, capture(region))
         value = self.patterns.lookup(key)
@@ -232,6 +248,36 @@ class VisualClient(Client):
         logging.info("Counter calibration %s=%s elapsed=%.3fs", kind, value, time.monotonic()-started)
         if kind == 'selected' and value is None:
             raise SelectionMismatch("Could not verify selected count")
+        return value
+
+    def read_number(self, kind):
+        if not self.hybrid or not self.valid() or time.monotonic() < self.cooldown.get(kind, 0):
+            return self.visual_number(kind)
+        self.cooldown.pop(kind, None)
+        start = time.monotonic()
+        region = self.layout[kind]
+        # Calibrate initial appearances; subsequent fast reads need no screenshot.
+        sampling = self.samples.get(kind, 0) < 3
+        key = self.patterns.key(kind, self.dpi, capture(region)) if sampling else None
+        def fallback():
+            self.cooldown[kind] = time.monotonic()+60
+            result = self.patterns.lookup(self.patterns.key(kind, self.dpi, capture(region)))
+            logging.info("Hybrid %s slow; visual for 60s, matched=%s", kind, result is not None)
+            return result
+        value = self.worker.read(kind, fallback)
+        if value is None:
+            return self.visual_number(kind)
+        if kind == "badge" and value in (0, 1):
+            live_key = self.patterns.key(kind, self.dpi, capture(region))
+            if bool(live_key) != bool(value):
+                logging.warning("End-of-queue badge disagrees with UIA; requesting full counters")
+                self.cooldown[kind] = time.monotonic()+60
+                return None
+        if key and kind not in self.cooldown and key == self.patterns.key(kind, self.dpi, capture(region)):
+            if kind != "badge" or value > 0:
+                self.patterns.learn(key, value)
+        self.samples[kind] = self.samples.get(kind, 0)+1
+        logging.info("Hybrid %s=%s elapsed=%.3fs", kind, value, time.monotonic()-start)
         return value
 
     def selected(self):
@@ -254,7 +300,10 @@ class VisualClient(Client):
         return False
 
     def click_download(self):
-        self.ready()
+        try:
+            self.ready()
+        except SelectionMismatch as error:
+            raise NotClicked(str(error)) from error
         if not self.valid():
             return super().click_download()
         region = self.layout["button"]
@@ -262,11 +311,15 @@ class VisualClient(Client):
         if not key or key != self.button_key:
             button = self.control("btnDownloadRecord")
             if not button.is_enabled() or box(button.rectangle()) != region:
-                raise SelectionMismatch("Download button moved or disabled")
+                raise NotClicked("Download button moved or disabled")
             # Require the UIA hit test on the first appearance of a new button.
             super().click_download()
             self.button_key = key
             return
         x1,y1,x2,y2 = region
         logging.info("Visual download button matched")
-        self.click_selection((x1+x2)//2, (y1+y2)//2)
+        try:
+            self.click_selection((x1+x2)//2, (y1+y2)//2)
+        except SelectionMismatch as error:
+            # click_selection raises this only in its pre-input checks.
+            raise NotClicked(str(error)) from error

@@ -87,6 +87,24 @@ class Replay:
 
 class Stability(unittest.TestCase):
     @patch("main.time.sleep")
+    def test_preclick_failure_does_not_spend_retry_or_leave_review(self, _):
+        from download import NotClicked
+        class LostFocus(Replay):
+            interrupted = False
+            def submit(self, count):
+                if not self.interrupted:
+                    self.interrupted = True
+                    raise NotClicked("focus lost before click")
+                super().submit(count)
+        client = LostFocus(self.root)
+        with Ledger(self.db) as ledger:
+            run(self.args, self.config, ledger, client)
+            self.assertEqual(ledger.attempts(clip_at(0)), 1)
+            self.assertFalse(ledger.inflight(DAY, "cam"))
+        self.assertEqual(sum(client.submissions), 51)
+        self.assertTrue(self.reports()[-1]["complete"])
+
+    @patch("main.time.sleep")
     def test_no_queue_query_before_next_selection(self, _):
         events = []
         class Trace(Replay):
