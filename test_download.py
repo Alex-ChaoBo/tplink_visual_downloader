@@ -10,6 +10,61 @@ from main import collect, dates, select_screen, requested_cameras, queue_capacit
 
 
 class DownloadTests(unittest.TestCase):
+    @unittest.skipUnless(__import__("sys").platform == "win32", "Windows client")
+    def test_partial_grid_only_defers_unchecked(self):
+        import numpy as np
+        from client import Client
+        from vision import Vision
+        from download import SelectionMismatch
+        client = Client.__new__(Client)
+        client.dpi = 96
+        client.vision = Vision.__new__(Vision)
+        client.frame = Mock(return_value=(1, np.ones((478, 600, 3), dtype=np.uint8), 26))
+        with tempfile.TemporaryDirectory() as folder:
+            client.debug = Path(folder)
+            for checked in (False, True):
+                controls = [(150, 10, 16, 16, True), (316, 10, 16, 16, checked)]
+                client.vision.previous_labels = {}
+                with patch.object(client.vision, "checkboxes", return_value=controls), patch.object(
+                    client.vision, "read_label", side_effect=[("07:02:17", 25), ("", 0)]
+                ):
+                    if checked:
+                        with self.assertRaises(SelectionMismatch):
+                            client.observe(strict=True, retries=0)
+                    else:
+                        _, cards, _ = client.observe(strict=True, retries=0)
+                        self.assertEqual(len(cards), 1)
+                        self.assertFalse(client.select_group(None, cards, 1, 7))
+
+    @unittest.skipUnless(__import__("sys").platform == "win32", "Windows client")
+    def test_fast_target_check(self):
+        import numpy as np
+        from client import Client
+        from vision import Card
+        client = Client.__new__(Client)
+        client.dpi = 96
+        card = Card(150, 10, False, "01:00:00", 12, (0, 0, 160, 109))
+        original = np.zeros((110, 160, 3), dtype=np.uint8)
+        original[99, 4] = 255
+        client._observed = 1, original, (card,)
+        current = original.copy()
+        client.frame = Mock(return_value=(1, current, 0))
+        self.assertFalse(client.confirm_targets(1, [card]))
+        current[5:16, 145:156, 0] = 255
+        self.assertTrue(client.confirm_targets(1, [card]))
+        current[99, 4] = 0
+        self.assertFalse(client.confirm_targets(1, [card]))
+
+    @unittest.skipUnless(__import__("sys").platform == "win32", "Windows client")
+    def test_covered_submit_never_clicks(self):
+        from client import Client
+        client = Mock()
+        client.selected.return_value = 15
+        with patch("client.Desktop"), patch("client.win32gui.GetForegroundWindow", return_value=client.window.handle):
+            with self.assertRaisesRegex(RuntimeError, "covered"):
+                Client.submit(client, 15)
+        client.control.return_value.click_input.assert_not_called()
+
     @unittest.skipUnless(__import__("sys").platform == "win32", "Windows vision dependencies")
     def test_scrolled_grid_excludes_clipped_checkbox_row(self):
         import numpy as np

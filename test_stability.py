@@ -86,6 +86,38 @@ class Replay:
 
 
 class Stability(unittest.TestCase):
+    @patch("main.time.sleep")
+    def test_final_scan_only_downloads_deferred_card(self, _):
+        class Gap(Replay):
+            def retreat(self, rect):
+                self.page = 0
+
+            def observe(self, strict):
+                rect, cards, pos = super().observe(strict)
+                if not self.individual_only:
+                    cards = [c for c in cards if c.stamp != "10:00:09"]
+                return rect, cards, pos
+        client = Gap(self.root)
+        with Ledger(self.db) as ledger:
+            run(self.args, self.config, ledger, client)
+        first, final = self.reports()
+        self.assertEqual((first["verified"], final["submitted"], final["verified"]), (50, 1, 51))
+        self.assertTrue(final["complete"])
+
+    @patch("main.time.sleep")
+    def test_unexpected_checked_reopens_before_submit(self, _):
+        class Stale(Replay):
+            def observe(self, strict):
+                rect, cards, pos = super().observe(strict)
+                if len(self.opened) == 1:
+                    cards[0].checked = True
+                return rect, cards, pos
+        client = Stale(self.root)
+        with Ledger(self.db) as ledger:
+            run(self.args, self.config, ledger, client)
+        self.assertGreaterEqual(len(client.opened), 2)
+        self.assertEqual(sum(client.submissions), 51)
+
     def test_version_tracks_runtime_changes_across_windows_copies(self):
         from main import RUNTIME_FILES, version_label
         for name in RUNTIME_FILES:
@@ -229,8 +261,9 @@ class Stability(unittest.TestCase):
         self.args.camera = "cam,other"
         with Ledger(self.db) as ledger, self.assertRaisesRegex(RuntimeError, "Incomplete camera"):
             run(self.args, self.config, ledger, client)
-        self.assertEqual(client.opened, ["cam"]*3 + ["other"])
-        first, second = self.reports()
+        self.assertEqual(client.opened, ["cam"]*3 + ["other"] + ["cam"]*3)
+        first, second, final = self.reports()
+        self.assertFalse(final["complete"])
         self.assertEqual((first["complete"], second["complete"]), (False, True))
         self.assertEqual(first["unscanned"], 51)
 

@@ -76,11 +76,18 @@ def select_screen(client, rect, pairs, pending, selected, limit, scroll, first_s
             expected = len(selected) + len(chunk)
             logging.info("Selecting %d clips from %s (%d/%d)", len(chunk), chunk[0][1].stamp,
                          expected, limit)
-            if len(chunk) > 1 and hasattr(client, "select_cards"):
+            if (len(chunk) > 1 and hasattr(client, "select_cards")
+                    and getattr(client, "individual_only", False) is not True):
                 client.select_cards(rect, [card for _, card in chunk], expected)
             else:
                 for clip, card in chunk:
-                    client.select(rect, card, len(selected) + 1)
+                    try:
+                        client.select(rect, card, len(selected) + 1)
+                    except SelectionMismatch:
+                        if getattr(client, "individual_only", False) is True:
+                            client.deferred_stamps.add(card.stamp)
+                            logging.warning("Deferring unstable checkbox %s until rescan", card.stamp)
+                        raise
                     selected.append(clip)
                 continue
             selected.extend(clip for clip, card in chunk)
@@ -187,7 +194,7 @@ def read_grid(client, previous_rect, previous):
 
 
 def restore_frame(client, progress, index):
-    entry = progress.checkpoint(index)
+    entry = None if getattr(progress, "full_scan", False) else progress.checkpoint(index)
     if entry:
         position, prefix = entry
         logging.info("Seeking to %.2f%%, checking anchor %s", position, prefix[-1].start)
@@ -248,16 +255,22 @@ def collect(client, ledger, root, day, camera, limit, retry_limit, dry_run, only
         frame = None
         identities = [Clip.from_screen(day, camera, card.stamp, card.duration) for card in cards]
         visible = set(identities)
-        if len(visible) != len(identities):
-            raise RuntimeError("Duplicate clip identities on screen. Download was stopped.")
+        if len({c.start for c in identities}) != len(identities):
+            raise GridError("Duplicate start times on screen; cannot uniquely select.")
+        # Keep the first duration when a unique start recurs across overlapping frames.
+        known = {c.start: c for c in (progress.seen if progress else found)}
+        known.update((c.start, c) for c in selected)
+        identities = [known.get(c.start, c) for c in identities]
+        visible = set(identities)
         if previous and not previous.intersection(visible):
             if hasattr(client, "scroll_grid"):
                 logging.warning("Lost screen overlap; retreating half a scroll step")
                 client.scroll_grid(rect, 20)
                 rect, cards, scroll = client.observe(strict=True)
                 identities = [Clip.from_screen(day, camera, card.stamp, card.duration) for card in cards]
+                identities = [known.get(c.start, c) for c in identities]
                 visible = set(identities)
-            if not previous.intersection(visible) or len(visible) != len(identities):
+            if not previous.intersection(visible) or len({c.start for c in identities}) != len(identities):
                 client.observe(strict=False)
                 raise GridError("Scroll lost screen overlap. An unseen row may have been skipped.")
         if identities != sorted(identities, key=lambda c: c.start):
@@ -269,14 +282,18 @@ def collect(client, ledger, root, day, camera, limit, retry_limit, dry_run, only
             with ledger.connection:
                 for clip in identities:
                     ledger.register(clip)
-        if any(clip not in selected and card.checked for clip, card in zip(identities, cards)):
-            raise RuntimeError("Client has unexpected checked clips.")
+        unexpected = [card.stamp for clip, card in zip(identities, cards)
+                      if clip not in selected and card.checked]
+        if unexpected:
+            raise SelectionMismatch(f"Unexpected checked clips {unexpected}; rebuilding from clean edit state.")
         logging.info("Checking this screen for already downloaded clips and new selections")
         pending = set()
         for clip, card in zip(identities, cards):
             if clip in found:
                 continue
             found.add(clip)
+            if card.stamp in vars(client).get("deferred_stamps", ()):
+                continue
             if clip in excluded:
                 continue
             attempts = ledger.attempts(clip)
@@ -294,6 +311,10 @@ def collect(client, ledger, root, day, camera, limit, retry_limit, dry_run, only
             if attempts >= retry_limit and not only_failed:
                 continue
             if not getattr(card, "selectable", True):
+                if progress and progress.total is not None and not only_failed:
+                    logging.warning("Deferring %s without a confirmed checkbox", card.stamp)
+                    client.partial_grid = True
+                    continue
                 raise GridError(f"Recording {card.stamp} has no confirmed checkbox or tracked batch.")
             if dry_run:
                 selected.append(clip)
@@ -538,13 +559,19 @@ def run(args, config, ledger, client):
     report = reports / f"{datetime.now():%Y%m%d-%H%M%S-%f}-{os.getpid()}.jsonl"
     logging.info("Camera reports: %s", report)
     skipped = []
-    for day in dates(args):
-        for camera in cameras:
+    jobs = [(day, cameras, False) for day in dates(args)]
+    for day, targets, rescan in jobs:
+        for camera in targets:
+            client.individual_only = rescan
+            client.deferred_stamps = set()
+            if rescan:
+                logging.info("Final full rescan: %s %s (individual checkboxes)", day, camera)
             with (nullcontext() if args.dry_run else Monitor(root, day, storage_wait)) as monitor:
                 ledger.monitor = monitor
                 if remaining is not None and remaining <= 0:
                     break
                 progress = ledger.progress = Progress(ledger, day, camera, report)
+                progress.full_scan = rescan
                 error = None
                 try:
                     for attempt in range(3):
@@ -566,9 +593,9 @@ def run(args, config, ledger, client):
                                 resume_queue(client, ledger, root, day, camera, config["timeout_seconds"])
                                 if ledger.inflight(day, camera) or client.counters()[0]:
                                     raise
+                            client.individual_only = True
                             if attempt == 2:
                                 error = exc
-                                skipped.append((day.isoformat(), camera))
                                 logging.error("Leaving camera incomplete after three attempts: %s", exc)
                                 break
                             time.sleep(attempt+1)
@@ -585,9 +612,14 @@ def run(args, config, ledger, client):
                         ledger.progress = None
                 if remaining is not None:
                     remaining -= progress.submitted
-                if (not args.dry_run and not error and (
-                        (args.command == "run" and args.limit is None and not row["complete"])
-                        or row["failed"] or row["review"])):
+                full_run = not args.dry_run and args.command == "run" and args.limit is None
+                if (full_run and not rescan and not row["complete"]
+                        and (row["unscanned"] or row["missing"] or row["review"])
+                        and config.get("rescan_incomplete", True)):
+                    jobs.append((day, [camera], True))
+                    logging.warning("Queued one final rescan for %s %s", day, camera)
+                elif error or (full_run and not row["complete"]) or (
+                        not args.dry_run and (row["failed"] or row["review"])):
                     skipped.append((day.isoformat(), camera))
             ledger.monitor = None
         if remaining is not None and remaining <= 0:
@@ -721,6 +753,7 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
                                       args.command == "retry", excluded=excluded,
                                       resume_after=resume_after)
             except SelectionMismatch as error:
+                client.individual_only = True
                 if selection_failures >= 2:
                     raise
                 selection_failures += 1
@@ -729,6 +762,7 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
                 resume_after = ()
                 continue
         staged = None
+        ready_at = time.monotonic()
         if not args.dry_run:
             ledger.recover_batches()
         logging.info("%s %s visible_unique=%s pending=%s", day, camera, seen, len(clips))
@@ -744,6 +778,7 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
             paths, ambiguous = ledger.resolve(root, clip, index)
             if paths or ambiguous:
                 raise GridError(f"Export appeared before submission at {clip.start}; rebuilding.")
+        checked_at = time.monotonic()
         before = counters if using_staged else queue_read(client, ledger)
         if (before[0] and not pending) or queue_capacity(before) < len(clips):
             raise RuntimeError("Count changed before submission. Download was stopped.")
@@ -751,6 +786,8 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
             raise SelectionMismatch("Count changed before submission. Download was stopped.")
         start = time.monotonic()
         batch = ledger.start(clips, before)
+        logging.info("Pre-submit timing: ledger/exports=%.2fs queue/count=%.2fs save=%.2fs",
+                     checked_at-ready_at, start-checked_at, time.monotonic()-start)
         logging.info("Submitting batch %s (%d selected, active=%d, failed=%d)",
                      batch, len(clips), before[0], before[2])
         try:
@@ -816,6 +853,7 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
                 stage_error = error
                 logging.warning("Next selection stopped; reconciling current batch first: %s", error)
                 if isinstance(error, SelectionMismatch):
+                    client.individual_only = True
                     logging.warning("Discarding unsubmitted selection and reopening after reconciliation")
                     stage_error = None
                     resume_after = ()
@@ -884,7 +922,7 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
             raise stage_error
 
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 RUNTIME_FILES = ("main.py", "client.py", "download.py", "exports.py", "progress.py", "vision.py", "verify.py")
 
 

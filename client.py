@@ -286,9 +286,11 @@ class Client:
     def clear_selection(self, remaining, *, backward=False):
         previous_position = None
         while remaining:
-            rect, cards, position = self.observe(strict=True)
-            for card in cards:
+            rect, cards, position = self.observe(strict=True, clearing=True)
+            for card in [*cards, *self.vision.unreadable_controls]:
                 if card.checked:
+                    if remaining <= 0:
+                        raise SelectionMismatch("More checked boxes than reported.")
                     remaining -= 1
                     self.toggle_card(rect, card, remaining, checked=False)
             if not remaining:
@@ -378,7 +380,7 @@ class Client:
                   if len(group) >= 8]
         return groups[0] if len(groups) == 1 else None
 
-    def observe(self, strict=False, *, retries=2):
+    def observe(self, strict=False, *, retries=2, clearing=False):
         logging.info("Capturing the cloud recording grid")
         rect, image, scroll = self.frame()
         if not image.any():
@@ -401,15 +403,46 @@ class Client:
             path = self.debug / "screenshots" / f"{stamp}.png"
             annotate(image, cards, uncertain, path)
             logging.info("Debug screenshot: %s", path)
-        if strict and (uncertain or not cards):
+        self.partial_grid = bool(uncertain)
+        if strict and (uncertain or not cards) and not (clearing and uncertain):
             if retries:
                 logging.warning("Uncertain grid, recapturing before any further clicks")
                 self._grid_tree = None
                 self.park_pointer()
                 time.sleep(0.65 if retries > 1 else 1.3)
-                return self.observe(strict=True, retries=retries - 1)
-            raise RuntimeError(f"Recognition uncertain: {len(cards)} recognized, {len(uncertain)} unreadable.")
+                return self.observe(strict=True, retries=retries - 1, clearing=clearing)
+            if not cards:
+                raise RuntimeError(f"Recognition uncertain: 0 recognized, {len(uncertain)} unreadable.")
+            if any(c.checked for c in self.vision.unreadable_controls):
+                raise SelectionMismatch("Unreadable selected card; rebuild selection before submission.")
+            logging.warning("Deferring unreadable targets: scroll=%s boxes=%s screenshot=%s",
+                            scroll, uncertain, path)
+        self._observed = rect, image, tuple(cards)
         return rect, cards, scroll
+
+    def confirm_targets(self, rect, cards):
+        previous = getattr(self, "_observed", None)
+        if not previous or previous[0] != rect or any(c not in previous[2] for c in cards):
+            return False
+        current, image, _ = self.frame()
+        if current != rect or image.shape != previous[1].shape:
+            return False
+        scale = self.dpi / 96
+        for card in cards:
+            left, top, right, _ = card.box
+            y = top + round(91 * scale)
+            region = np.s_[y-round(16*scale):y+round(19*scale), left:min(right, left+round(63*scale))]
+            if not image[region].size or not np.array_equal(image[region], previous[1][region]):
+                return False
+            step = max(1, round(2 * scale))
+            x, y = card.x, card.y
+            pixels = image[y-2*step:y+2*step+1:step, x-2*step:x+2*step+1:step]
+            if pixels.shape != (5, 5, 3):
+                return False
+            blue = pixels[:, :, 0].astype(int)
+            if np.count_nonzero((blue > 145) & (blue - pixels[:, :, 2] > 75)) < 9:
+                return False
+        return True
 
     def select(self, rect, card, expected):
         self.toggle_card(rect, card, expected, checked=True)
@@ -427,16 +460,27 @@ class Client:
                 count_confirmed = False
                 if attempt:
                     raise
+            if count_confirmed and not attempt:
+                check = time.monotonic()
+                if self.confirm_targets(rect, cards):
+                    logging.info("Selection confirmed: selected=%d targets=%d check=%.2fs",
+                                 expected, len(cards), time.monotonic()-check)
+                    return
+                logging.info("Target check uncertain; rechecking full grid")
             current_rect, visible, _ = self.observe(strict=True)
             if current_rect != rect:
                 raise SelectionMismatch("Recording grid moved during selection.")
-            by_position = {(card.x, card.y): card for card in visible}
             missing = []
             for original in cards:
-                current = by_position.get((original.x, original.y))
-                if (current is None or not current.selectable or current.stamp != original.stamp
-                        or current.duration != original.duration):
-                    raise SelectionMismatch("Recording identity changed during selection.")
+                matches = [c for c in visible if c.stamp == original.stamp and c.selectable]
+                tolerance = round(4 * vars(self).get("dpi", 96) / 96)
+                if len(matches) != 1 or max(abs(matches[0].x-original.x),
+                                            abs(matches[0].y-original.y)) > tolerance:
+                    raise SelectionMismatch(f"Recording identity changed: expected={original} matches={matches}")
+                current = matches[0]
+                if current.duration != original.duration:
+                    logging.warning("Duration drift at %s: %s -> %s; unique start confirmed",
+                                    original.stamp, original.duration, current.duration)
                 if not current.checked:
                     missing.append(current)
             if not missing:
@@ -449,6 +493,8 @@ class Client:
             remaining = missing
 
     def select_group(self, rect, cards, expected, hour):
+        if getattr(self, "partial_grid", False) or getattr(self, "individual_only", False):
+            return False
         if hour is None:
             target = self.control("btnSelectAllRecord", optional=True)
         else:
@@ -462,13 +508,13 @@ class Client:
         if target is None or not target.is_enabled():
             return False
         if any(self.checkbox_is_blue(rect.left + card.x, rect.top + card.y) for card in cards):
-            raise RuntimeError("Group selection changed before click. Download was stopped.")
+            raise SelectionMismatch("Group selection changed before click. Download was stopped.")
         logging.info("Selecting %d clips with %s", len(cards), "Select All" if hour is None else f"{hour}:00")
         point = target.rectangle().mid_point()
         self.click_selection(point.x, point.y)
         self.wait_selected(expected)
         if not all(self.checkbox_is_blue(rect.left + card.x, rect.top + card.y) for card in cards):
-            raise RuntimeError("Not all intended group checkboxes were checked. Download was stopped.")
+            raise SelectionMismatch("Not all intended group checkboxes were checked. Download was stopped.")
         return True
 
     def wait_desktop(self, timeout):
@@ -537,7 +583,7 @@ class Client:
     def toggle_card(self, rect, card, expected, checked):
         x, y = rect.left + card.x, rect.top + card.y
         if self.checkbox_is_blue(x, y) == checked:
-            raise RuntimeError("Checkbox changed before click. Download was stopped.")
+            raise SelectionMismatch("Checkbox changed before click. Download was stopped.")
         self.click_selection(x, y)
         self.wait_selected(expected)
         if self.checkbox_is_blue(x, y) != checked:
@@ -707,10 +753,17 @@ class Client:
     def submit(self, expected):
         if not 1 <= expected <= 50 or self.selected() != expected:
             raise RuntimeError("Selection mismatch. Download was stopped.")
-        if self.control("btnDownloading", optional=True) is not None:
-            raise RuntimeError("Download center is covering the replay page.")
         started = time.monotonic()
-        self.control("btnDownloadRecord").click_input()
+        button = self.control("btnDownloadRecord")
+        point = button.rectangle().mid_point()
+        # Hit-test the actual button instead of enumerating all popup descendants.
+        hit = Desktop(backend="uia").from_point(point.x, point.y)
+        if (win32gui.GetForegroundWindow() != self.window.handle
+                or hit.element_info.automation_id != button.element_info.automation_id
+                or hit.process_id() != self.window.process_id()):
+            raise RuntimeError("Download button covered or client not foreground. Submission stopped.")
+        logging.info("Download button ready: lookup=%.2fs", time.monotonic()-started)
+        button.click_input()
         logging.info("Download clicked; confirming selection reset and checking for queue limit")
         clicked = time.monotonic()
         deadline = clicked + 3

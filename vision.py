@@ -223,6 +223,7 @@ class Vision:
             origins[origin] = (x + cw//2, y + ch//2, checked)
         cards = []
         uncertain = []
+        self.unreadable_controls = []
         current_labels = {}
         for left, top in sorted(origins, key=lambda p: (round(p[1] / 6), p[0])):
             control = origins[left, top]
@@ -246,6 +247,7 @@ class Vision:
             if not stamp or not length:
                 if control is not None:
                     uncertain.append(box)
+                    self.unreadable_controls.append(Card(x, y, checked, "", 0, box))
                 continue
             current_labels[key] = (stamp, length)
             cards.append(Card(x, y, checked, stamp, length, box,
