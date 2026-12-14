@@ -13,7 +13,7 @@ import win32ui
 import win32con
 
 from client import Client, Desktop
-from download import NotClicked, SelectionMismatch
+from download import CounterUnavailable, NotClicked, SelectionMismatch
 
 
 def loading(image):
@@ -50,6 +50,10 @@ class Templates:
         row = self.db.execute("SELECT value FROM patterns WHERE id=? AND votes>=2 AND value>=0",
                               (key,)).fetchone()
         return row[0] if row else None
+
+    def invalidate(self, key):
+        with self.db:
+            self.db.execute("DELETE FROM patterns WHERE id=?", (key,))
 
     def learn(self, key, value):
         if not key or value is None or not 0 <= value <= 50:
@@ -123,7 +127,7 @@ class ReadWorker:
         except (EOFError, OSError):
             logging.warning("Counter reader disconnected")
         self.close()
-        raise SelectionMismatch(f"Visual {kind} counter fallback unavailable; rebuilding")
+        raise CounterUnavailable(f"Visual {kind} counter fallback unavailable; rebuilding")
 
 
 def box(rect):
@@ -281,7 +285,33 @@ class VisualClient(Client):
         return value
 
     def selected(self):
-        return self.read_number("selected")
+        try:
+            return self.read_number("selected")
+        except CounterUnavailable as exc:
+            logging.warning("Selection reader unavailable; retrying once: %s", exc)
+            return self.recheck_selected(None)
+
+    def recheck_selected(self, expected):
+        # A delayed Qt label can teach the cache that the image for 1 means 0.
+        # Re-read in a fresh process without any cached UIA wrappers or templates.
+        if not self.valid():
+            raise SelectionMismatch("Layout changed during selection count recovery.")
+        region = self.layout["selected"]
+        key = self.patterns.key("selected", self.dpi, capture(region))
+        cached = self.patterns.lookup(key) if key else None
+        self.worker.close()
+        self.cooldown.pop("selected", None)
+        self.samples["selected"] = 0
+        value = self.worker.read("selected")
+        if value is None or not self.valid():
+            raise SelectionMismatch("Cannot confirm live selected count.")
+        if key and key == self.patterns.key("selected", self.dpi, capture(region)):
+            if cached is not None and (cached != value or (expected is not None and cached != expected)):
+                self.patterns.invalidate(key)
+                logging.warning("Discarded suspect selection template: cached=%s live=%s expected=%s",
+                                cached, value, expected)
+        logging.info("Fresh selection count=%s expected=%s", value, expected)
+        return value
 
     def badge(self):
         return self.read_number("badge")

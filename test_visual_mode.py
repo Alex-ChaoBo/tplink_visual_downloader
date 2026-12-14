@@ -5,6 +5,41 @@ from unittest.mock import Mock, patch
 
 @unittest.skipUnless(sys.platform == "win32", "Windows visual client")
 class VisualTests(unittest.TestCase):
+    @patch("client.time.sleep")
+    @patch("visual_mode.capture")
+    def test_stale_zero_after_one_click(self, capture, sleep):
+        import numpy as np
+        from visual_mode import VisualClient, Templates
+        client = VisualClient.__new__(VisualClient)
+        client.layout = {"selected": (0,0,8,8)}
+        client.dpi = 96
+        client.hybrid = False
+        client.valid = Mock(return_value=True)
+        client.patterns = Templates(":memory:")
+        self.addCleanup(client.patterns.db.close)
+        image = capture.return_value = np.arange(192,dtype=np.uint8).reshape(8,8,3)
+        key = client.patterns.key("selected",96,image)
+        for _ in range(2):
+            client.patterns.learn(key,0)
+        client.cooldown, client.samples = {}, {}
+        client.worker = Mock()
+        client.worker.read.return_value = 1
+        client.click_selection = Mock()
+        client.checkbox_is_blue = Mock(side_effect=[False, True])
+        client.select(Mock(left=0,top=0),Mock(x=5,y=6),1)
+        client.click_selection.assert_called_once_with(5,6)
+        client.worker.close.assert_called_once()
+        self.assertIsNone(client.patterns.lookup(key))
+
+    def test_selection_worker_restarts_once(self):
+        from visual_mode import VisualClient, CounterUnavailable
+        client = VisualClient.__new__(VisualClient)
+        client.read_number = Mock(side_effect=CounterUnavailable())
+        client.recheck_selected = Mock(side_effect=CounterUnavailable())
+        with self.assertRaises(CounterUnavailable):
+            client.selected()
+        client.recheck_selected.assert_called_once_with(None)
+
     def test_conflict_disables_pattern(self):
         from visual_mode import Templates
         data = Templates(":memory:")

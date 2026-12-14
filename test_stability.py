@@ -332,6 +332,38 @@ class Stability(unittest.TestCase):
         self.assertEqual((first["complete"], second["complete"]), (False, True))
         self.assertEqual(first["unscanned"], 51)
 
+    @patch("main.time.sleep")
+    def test_badge_timeout_during_repair_reconciles_once(self, _):
+        from main import QueueReader, resume_queue
+        from download import CounterUnavailable
+        client = Mock()
+        client.badge.side_effect = CounterUnavailable("badge timeout")
+        client.counters.return_value = (0, 90, 2)
+        with Ledger(self.db) as ledger:
+            reader = ledger.queue_reader = QueueReader(client)
+            reader.last = (15, 75, 1)
+            for i in (1, 2):
+                clip = clip_at(i)
+                ledger.start([clip], (1, 75, 1))
+                export(self.root, clip)
+            resume_queue(client, ledger, self.root, DAY, "cam", 10)
+            self.assertFalse(ledger.inflight(DAY, "cam"))
+            self.assertTrue(all(ledger.done(clip_at(i)) for i in (1,2)))
+            self.assertEqual(reader.last, (0,90,2))
+            client.counters.assert_called_once()
+            client.badge.assert_called_once()
+
+    def test_badge_failure_never_assumes_free_slots(self):
+        from main import QueueReader
+        from download import CounterUnavailable
+        client = Mock()
+        reader = QueueReader(client)
+        reader.last = (49, 100, 1)
+        client.badge.side_effect = CounterUnavailable()
+        client.counters.side_effect = RuntimeError("center unavailable")
+        with self.assertRaisesRegex(RuntimeError, "center unavailable"):
+            reader.read()
+
     def test_unknown_cloud_total_is_not_complete(self):
         with Ledger(self.db) as ledger:
             progress = Progress(ledger, DAY, "cam", self.root / "audit.jsonl")

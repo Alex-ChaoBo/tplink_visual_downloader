@@ -10,7 +10,7 @@ from datetime import date, datetime, timedelta
 from itertools import groupby
 from pathlib import Path
 
-from download import Clip, Ledger, NotClicked, QueueLimitError, SelectionMismatch, exports_for_day
+from download import CounterUnavailable, Clip, Ledger, NotClicked, QueueLimitError, SelectionMismatch, exports_for_day
 from exports import Index, Monitor, retry_io, scan
 from progress import Progress
 
@@ -21,16 +21,24 @@ class QueueReader:
         self.last = None
         self.changed = 0
         self.read_at = 0
+        self.full_read = False
 
     def read(self):
         now = time.monotonic()
         if self.last is not None and now - self.read_at < 1:
             return self.last
-        active = self.client.badge() if self.last is not None else None
+        try:
+            active = self.client.badge() if self.last is not None else None
+        except CounterUnavailable as exc:
+            logging.warning("Badge unavailable; checking download center: %s", exc)
+            overlay.update("红标异常，核对下载中心")
+            active = None
+        self.full_read = False
         if self.last is not None:
             logging.info("Badge read: active=%s elapsed=%.3fs", active, time.monotonic()-now)
         if active is None or (active and active == self.last[0] and now - self.changed >= 60):
             self.last = self.client.counters()
+            self.full_read = True
             self.changed = time.monotonic()
             logging.info("Download center baseline: %s", self.last)
         else:
@@ -445,16 +453,16 @@ def settle_queue(client, ledger, root, pending, timeout):
         if idle is None:
             reader = getattr(ledger, "queue_reader", None)
             if reader:
-                first = reader.last is None
                 current = queue_read(client, ledger)
                 if current[0]:
                     overlay.update("等待队列结束")
                     logging.info("Waiting for remaining downloads via queue badge")
                     time.sleep(2)
                     continue
-                # The initial baseline already came from the full download center.
-                counters = current if first else client.counters()
+                # A fresh download-center fallback already includes failures.
+                counters = current if reader.full_read else client.counters()
                 reader.last = counters
+                reader.full_read = True
                 reader.changed = reader.read_at = time.monotonic()
             else:
                 counters = client.counters()
@@ -647,8 +655,8 @@ def run(args, config, ledger, client):
                 if remaining is not None:
                     remaining -= progress.submitted
                 full_run = not args.dry_run and args.command == "run" and args.limit is None
-                if (full_run and not rescan and not row["complete"]
-                        and (row["unscanned"] or row["missing"] or row["review"])
+                if (full_run and not rescan and (error or not row["complete"])
+                        and (error or row["unscanned"] or row["missing"] or row["review"])
                         and config.get("rescan_incomplete", True)):
                     jobs.append((day, [camera], True))
                     logging.warning("Queued one final rescan for %s %s", day, camera)
@@ -974,7 +982,7 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
             raise stage_error
 
 
-VERSION = "2.3.0-beta.1"
+VERSION = "2.3.0-beta.2"
 RUNTIME_FILES = ("overlay.py", "report.py", "visual_mode.py", "main.py", "client.py", "download.py", "exports.py", "progress.py", "vision.py", "verify.py")
 
 

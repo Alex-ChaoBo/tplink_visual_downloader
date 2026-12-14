@@ -15,6 +15,10 @@ class SelectionMismatch(RuntimeError):
     """A click has not produced the expected selection state."""
 
 
+class CounterUnavailable(SelectionMismatch):
+    """The isolated counter reader did not return a usable response."""
+
+
 class NotClicked(SelectionMismatch):
     """Submission was cancelled before sending any mouse input."""
 

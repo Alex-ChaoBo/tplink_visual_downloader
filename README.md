@@ -1,8 +1,14 @@
 # TP-LINK 物联云录像下载器
 
+## v2.3.0-beta.2 补下载恢复
+
+勾选数持续不符时，程序会重建计数进程并绕过缓存读取。红标读取超时会转到下载中心核对容量。
+如果两种方式都失败，请检查下载中心后重跑原命令，保留 state 和原有录像。
+完整运行时，局部识别异常连续三次且已确认队列安全后，程序继续下一台，最后补扫一次（默认开启 rescan_incomplete）。
+
 ## v2.3 进度悬浮窗
 
-更新时请一并复制 overlay.py、main.py、client.py。保留自己的 config.yaml 和 run.ps1，原命令不变。
+从 v2.2 更新到 v2.3.0-beta.2 时请一并复制 overlay.py、main.py、client.py、download.py、visual_mode.py。保留自己的 config.yaml 和 run.ps1，原命令不变。
 run、retry 和执行补下载时默认开启，模拟运行也能预览。仅查询报告或 observe 不显示。
 
 面板跟随前台客户端，在回放左上方显示。切换到其他窗口、最小化或空间不足时自动隐藏。

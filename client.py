@@ -668,9 +668,12 @@ class Client:
             return
         logging.warning("Waiting for selection count: actual=%d expected=%d", actual, expected)
         # Even the first UIA read can take several seconds on a busy VM.
-        for _ in range(40):
+        for attempt in range(40):
             time.sleep(0.2)
-            actual = self.selected()
+            if attempt == 2 and hasattr(type(self), "recheck_selected"):
+                actual = self.recheck_selected(expected)
+            else:
+                actual = self.selected()
             if actual == expected or time.monotonic() >= deadline:
                 break
         if actual != expected:
