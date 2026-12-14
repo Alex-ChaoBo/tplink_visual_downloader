@@ -26,6 +26,8 @@ class QueueReader:
         if self.last is not None and now - self.read_at < 1:
             return self.last
         active = self.client.badge() if self.last is not None else None
+        if self.last is not None:
+            logging.info("Badge read: active=%s elapsed=%.3fs", active, time.monotonic()-now)
         if active is None or (active and active == self.last[0] and now - self.changed >= 60):
             self.last = self.client.counters()
             self.changed = time.monotonic()
@@ -138,8 +140,12 @@ def find_resume_frame(client, day, camera, anchors, *, seek_back=True):
     last_start = max(clip.start for clip in checkpoint)
     previous = None
     try:
+        cached = None
+        if not seek_back and hasattr(type(client), "resume_frame"):
+            cached = client.resume_frame(last_start)
         for _ in range(12):
-            frame = client.observe(strict=True)
+            frame = cached if cached is not None else client.observe(strict=True)
+            cached = None
             rect, cards, scroll = frame
             visible = [Clip.from_screen(day, camera, card.stamp, card.duration) for card in cards]
             if not visible or len(set(visible)) != len(visible):
@@ -540,7 +546,7 @@ def preselect(client, config, *args, **kwargs):
 
 def recoverable(error):
     return isinstance(error, (SelectionMismatch, GridError)) or str(error).startswith((
-        "Recognition uncertain:", "Could not uniquely locate btnCloudRecord.",
+        "Recognition uncertain:", "Timed out waiting for btnCloudRecord", "Could not uniquely locate btnCloudRecord.",
         "Could not uniquely locate cloudStorageTreeView.", "The cloud recording list did not",
         "Could not confirm the start of the cloud", "Client has unexpected checked clips.",
         "Duplicate clip identities on screen.", "Could not confirm the selected camera:",
@@ -671,11 +677,15 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
         raise ValueError("refill_size must be between 0 and 49")
     ledger.queue_reader = QueueReader(client) if refill and hasattr(type(client), "badge") else None
     ledger.adaptive = bool(refill and config.get("adaptive_refill", refill >= 5))
+    continuous = config.get("continuous_batch_size", 15)
+    if type(continuous) is not int or not 1 <= continuous <= 50:
+        raise ValueError("continuous_batch_size must be between 1 and 50")
     initial = config.get("initial_batch_size", 20)
     if type(initial) is not int or not 1 <= initial <= 50:
         raise ValueError("initial_batch_size must be between 1 and 50")
     if ledger.adaptive:
-        logging.info("Adaptive refill enabled: first=%d, subsequent=20/15/10", initial)
+        logging.info("Continuous selection: first=%d next=%d", initial, continuous)
+    ready_counts = None
     pending = {}
     if not args.dry_run:
         if refill:
@@ -693,7 +703,8 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
             break
         capacity = 50
         if not args.dry_run:
-            counters = queue_read(client, ledger)
+            counters = ready_counts if ready_counts is not None else queue_read(client, ledger)
+            ready_counts = None
             if counters[0] and not pending:
                 raise RuntimeError("Wait for existing downloads before starting a batch.")
             ledger.progress.reserved_failures = counters[2]
@@ -835,11 +846,9 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
             try:
                 next_size = min(refill, max(1, 49 - before[2])) if rolling else queue_capacity(before)
                 if rolling and ledger.adaptive:
-                    # Use the live queue after submission. Falling behind should
-                    # increase batch size, not trap refills at five clips.
-                    live = queue_read(client, ledger)
-                    next_size = min(refill_target(live[0]), 50 - live[2])
-                    logging.info("Preparing refill: active=%d target=%d", live[0], next_size)
+                    # Prepare immediately. Capacity is measured only once the selection is ready.
+                    next_size = min(continuous, 50 - before[2])
+                    logging.info("Continuing at %s without polling queue; target=%d", clips[-1].start, next_size)
                 excluded = {c for _, group in pending.values() for c in group} if rolling else set(clips)
                 staged = preselect(
                     client, config, ledger, root, day, camera,
@@ -864,6 +873,7 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
                 while time.monotonic() < deadline:
                     current = queue_read(client, ledger)
                     if queue_capacity(current) >= len(staged[0]):
+                        ready_counts = current
                         logging.info("Refill ready: active=%d free=%d", current[0], queue_capacity(current))
                         break
                     if not current[0]:
@@ -922,7 +932,7 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
             raise stage_error
 
 
-VERSION = "1.4.1"
+VERSION = "1.5.0"
 RUNTIME_FILES = ("main.py", "client.py", "download.py", "exports.py", "progress.py", "vision.py", "verify.py")
 
 

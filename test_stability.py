@@ -87,6 +87,53 @@ class Replay:
 
 class Stability(unittest.TestCase):
     @patch("main.time.sleep")
+    def test_no_queue_query_before_next_selection(self, _):
+        events = []
+        class Trace(Replay):
+            def submit(self, count):
+                events.append("submit")
+                super().submit(count)
+            def select(self, *args):
+                events.append("select")
+                super().select(*args)
+            def badge(self):
+                events.append("badge")
+                return 0
+            def counters(self):
+                events.append("center")
+                return super().counters()
+        with Ledger(self.db) as ledger:
+            run(self.args, self.config, ledger, Trace(self.root))
+        first = events.index("submit")
+        self.assertEqual(events[first+1:first+16], ["select"]*15)
+        self.assertEqual(events[first+16], "badge")
+
+    @unittest.skipUnless(__import__("sys").platform == "win32", "Windows client")
+    def test_cached_cursor_requires_unchanged_labels_and_unchecked_target(self):
+        import numpy as np
+        from client import Client
+        from vision import Card
+        c = Client.__new__(Client)
+        c.window = Mock(handle=123)
+        c.selected = lambda: 0
+        c.partial_grid = False
+        c.dpi = 96
+        c.vision = Mock()
+        cards = (Card(150, 10, False, "10:00:00", 15, (0,0,161,109)),
+                 Card(316, 10, False, "10:00:01", 15, (166,0,327,109)))
+        image = np.ones((120, 350, 3), dtype=np.uint8)
+        image[98, 171] = 240
+        c._observed = 1, image, cards
+        c.frame = lambda: (1, image.copy(), 35)
+        with patch("client.win32gui.GetForegroundWindow", return_value=123):
+            c.vision.checkboxes.return_value = [(308,2,16,16,True)]
+            self.assertIsNone(c.resume_frame(clip_at(0).start))
+            c.vision.checkboxes.return_value = [(308,2,16,16,False)]
+            self.assertEqual(c.resume_frame(clip_at(0).start)[1], list(cards))
+            image[98,171] = 0
+            self.assertIsNone(c.resume_frame(clip_at(0).start))
+
+    @patch("main.time.sleep")
     def test_final_scan_only_downloads_deferred_card(self, _):
         class Gap(Replay):
             def retreat(self, rect):
@@ -439,7 +486,7 @@ class Stability(unittest.TestCase):
         client = Replay(self.root)
         with Ledger(self.db) as ledger:
             run(self.args, self.config, ledger, client)
-        self.assertEqual(client.submissions, [20, 20, 11])
+        self.assertEqual(client.submissions, [20, 15, 15, 1])
         self.assertTrue(self.reports()[0]["complete"])
 
     def test_refill_boundaries(self):

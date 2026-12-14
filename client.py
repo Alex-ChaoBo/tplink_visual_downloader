@@ -1,4 +1,5 @@
 import ctypes
+from dataclasses import replace
 from _ctypes import COMError
 import logging
 import re
@@ -92,6 +93,8 @@ class Client:
 
     def open_day(self, day, camera):
         self._grid_tree = None
+        self._grid_geometry = None
+        self._observed = None
         self._selection_label = None
         self.window.set_focus()
         self._play_button = None
@@ -254,8 +257,7 @@ class Client:
                    for item in page.descendants(control_type="Text"))
 
     def rewind(self):
-        logo = self.control("labelLogo").rectangle().mid_point()
-        mouse.move(coords=(logo.x, logo.y))
+        self.park_pointer()
         rect, image, scroll = self.frame()
         if scroll is not None and scroll > 0:
             thumb = self.scroll_thumb(image)
@@ -296,7 +298,13 @@ class Client:
         return True
 
     def park_pointer(self):
-        point = self.control("labelLogo").rectangle().mid_point()
+        bounds = win32gui.GetWindowRect(self.window.handle)
+        cached = getattr(self, "_logo_position", None)
+        if not cached or cached[0] != bounds:
+            point = self.control("labelLogo").rectangle().mid_point()
+            self._logo_position = bounds, point
+        else:
+            point = cached[1]
         mouse.move(coords=(point.x, point.y))
 
     def cloud_total(self):
@@ -367,6 +375,18 @@ class Client:
     def frame(self):
         started = time.monotonic()
         tree = getattr(self, "_grid_tree", None)
+        bounds = win32gui.GetWindowRect(self.window.handle)
+        cached = getattr(self, "_grid_geometry", None)
+        if (tree is not None and cached and cached[0] == bounds
+                and win32gui.GetForegroundWindow() == self.window.handle):
+            rect = cached[1]
+            image = cv2.cvtColor(np.array(ImageGrab.grab(
+                (rect.left, rect.top, rect.right, rect.bottom), all_screens=True)), cv2.COLOR_RGB2BGR)
+            top = self.scroll_position(image)
+            if top is not None:
+                logging.info("Cached grid capture and scroll: %.3fs", time.monotonic()-started)
+                return rect, image, top
+        self._grid_geometry = None
         if tree is not None:
             try:
                 rect = tree.rectangle()
@@ -393,6 +413,8 @@ class Client:
                 self._grid_scroll = False
         if top is None:
             top = self.scroll_position(image)
+            if top is not None:
+                self._grid_geometry = bounds, rect
         logging.info("Grid timing: locate=%.3fs capture=%.3fs scroll=%.3fs",
                      located-started, captured-located, time.monotonic()-captured)
         return rect, image, top
@@ -456,6 +478,35 @@ class Client:
                             scroll, uncertain, path)
         self._observed = rect, image, tuple(cards)
         return rect, cards, scroll
+
+    def resume_frame(self, last):
+        previous = getattr(self, "_observed", None)
+        if not previous or self.partial_grid or self.selected() != 0:
+            return None
+        old_rect, old_image, cards = previous
+        indices = [i for i, c in enumerate(cards) if c.stamp == last.strftime("%H:%M:%S")]
+        if len(indices) != 1 or win32gui.GetForegroundWindow() != self.window.handle:
+            return None
+        rect, image, scroll = self.frame()
+        if rect != old_rect or old_image.shape != image.shape:
+            return None
+        scale = self.dpi / 96
+        mask = cv2.inRange(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), 99, 255)
+        controls = {(x+w//2, y+h//2): checked for x, y, w, h, checked
+                    in self.vision.checkboxes(image, mask, scale)}
+        for i, card in enumerate(cards):
+            left, top, right, _ = card.box
+            y = top + round(91 * scale)
+            region = np.s_[y:y+round(17*scale), left:min(right, left+round(63*scale))]
+            if not np.array_equal(image[region], old_image[region]):
+                return None
+            if i > indices[0] and (not card.selectable or controls.get((card.x, card.y)) is not False):
+                return None
+        refreshed = [replace(c, checked=False) for c in cards]
+        self._observed = rect, image, tuple(refreshed)
+        logging.info("Cursor reused after %s: %d remaining on screen, no OCR",
+                     last, len(cards)-indices[0]-1)
+        return rect, refreshed, scroll
 
     def confirm_targets(self, rect, cards):
         previous = getattr(self, "_observed", None)
@@ -651,26 +702,38 @@ class Client:
         # Qt maps a full wheel notch to several rows. A third of a notch
         # leaves enough overlap even when an hour group ends mid-screen.
         win32api.mouse_event(win32con.MOUSEEVENTF_WHEEL, 0, 0, distance, 0)
-        logo = self.control("labelLogo").rectangle().mid_point()
-        mouse.move(coords=(logo.x, logo.y))
+        self.park_pointer()
         time.sleep(0.35)
 
     def badge(self):
         # The Qt toolbar contracts to the icon width when the badge disappears.
         try:
-            widget = self.control("widgetDownload")
+            label = getattr(self, "_badge_label", None)
+            if label is not None:
+                try:
+                    value = label.window_text().strip()
+                    if value.isdecimal() and 1 <= int(value) <= 50 and label.is_visible():
+                        return int(value)
+                except (COMError, RuntimeError, OSError, AttributeError):
+                    pass
+                self._badge_label = None
+            widget = getattr(self, "_badge_widget", None)
+            if widget is None or not widget.is_visible():
+                self._badge_widget = widget = self.control("widgetDownload")
             children = {item.element_info.automation_id.split(".")[-1]: item
                         for item in widget.children() if item.is_visible()}
             label = children.get("labelDownloadNum")
             if label is not None:
                 value = label.window_text().strip()
                 if value.isdecimal() and 0 <= int(value) <= 50:
+                    self._badge_label = label
                     return int(value)
             elif "btnDownload" in children:
                 width = widget.rectangle().width()
                 if 0 < width == children["btnDownload"].rectangle().width():
                     return 0
-        except (RuntimeError, OSError, AttributeError) as error:
+        except (COMError, RuntimeError, OSError, AttributeError) as error:
+            self._badge_widget = None
             logging.warning("Queue badge unavailable: %s", error)
         return None
 

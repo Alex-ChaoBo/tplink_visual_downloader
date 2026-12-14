@@ -7,6 +7,7 @@ retry_limit: 3
 refill_size: 12
 adaptive_refill: true
 initial_batch_size: 20
+continuous_batch_size: 15
 storage_retry_seconds: 45
 desktop_wait_seconds: 15
 
