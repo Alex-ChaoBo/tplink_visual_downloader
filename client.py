@@ -548,6 +548,9 @@ class Client:
             for card in remaining:
                 self.click_selection(rect.left + card.x, rect.top + card.y)
                 time.sleep(0.12)
+            if not attempt and getattr(self, "visual_checks", False) is True and self.confirm_targets(rect, cards):
+                logging.info("Visible timestamps and checks confirmed; batch count due before submit")
+                return
             try:
                 self.wait_selected(expected)
                 count_confirmed = True

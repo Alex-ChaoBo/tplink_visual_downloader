@@ -364,6 +364,30 @@ class Stability(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "center unavailable"):
             reader.read()
 
+    @patch("main.time.sleep")
+    def test_preselection_mismatch_keeps_anchor_and_does_not_reopen(self, _):
+        from download import SelectionMismatch
+        class Recover(Replay):
+            interrupted = False
+            def select(self, rect, card, count):
+                super().select(rect, card, count)
+                if self.success == 20 and not self.interrupted:
+                    self.interrupted = True
+                    raise SelectionMismatch("stale zero")
+            def recheck_selected(self, expected):
+                return self.selected()
+            def clear_selection(self, remaining, backward):
+                assert remaining == 1 and backward
+                self.clicks.clear()
+        client = Recover(self.root)
+        self.args.limit = 25
+        with Ledger(self.db) as ledger:
+            run(self.args, self.config, ledger, client)
+            self.assertTrue(all(ledger.done(clip_at(i)) for i in range(25)))
+        self.assertEqual(client.opened, ["cam"])
+        self.assertEqual(client.submissions, [20,5])
+        self.assertTrue(client.interrupted)
+
     def test_unknown_cloud_total_is_not_complete(self):
         with Ledger(self.db) as ledger:
             progress = Progress(ledger, DAY, "cam", self.root / "audit.jsonl")

@@ -186,6 +186,25 @@ def find_resume_frame(client, day, camera, anchors, *, seek_back=True):
     return None, set()
 
 
+def recover_cursor(client, anchors):
+    """Keep the last submitted position only after clearing unsubmitted checks."""
+    if not anchors or not hasattr(type(client), "recheck_selected"):
+        return ()
+    try:
+        overlay.update("核对勾选，保留上批位置")
+        count = client.recheck_selected(None)
+        if count:
+            client.clear_selection(count, backward=True)
+        if client.selected() == 0:
+            logging.info("Selection cleared; retaining cursor at %s", anchors[-1].start)
+            return anchors
+    except RuntimeError as exc:
+        if desktop_lost(exc):
+            raise
+        logging.warning("Cannot recover selection locally: %s", exc)
+    return ()
+
+
 def discard_selection(client, anchors, count):
     if not count:
         return anchors
@@ -808,9 +827,9 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
                 if selection_failures >= 2:
                     raise
                 selection_failures += 1
-                logging.warning("%s Reopening to rebuild selection (%d/2)", error, selection_failures)
+                logging.warning("%s Rebuilding selection (%d/2)", error, selection_failures)
                 staged = None
-                resume_after = ()
+                resume_after = recover_cursor(client, resume_after) if selection_failures == 1 else ()
                 continue
         staged = None
         ready_at = time.monotonic()
@@ -833,8 +852,10 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
         before = counters if using_staged else queue_read(client, ledger)
         if (before[0] and not pending) or queue_capacity(before) < len(clips):
             raise RuntimeError("Count changed before submission. Download was stopped.")
+        overlay.update("核对提交数量", selected=len(clips))
         if client.selected() != len(clips):
-            raise SelectionMismatch("Count changed before submission. Download was stopped.")
+            if not hasattr(type(client), "recheck_selected") or client.recheck_selected(len(clips)) != len(clips):
+                raise SelectionMismatch("Count changed before submission. Download was stopped.")
         start = time.monotonic()
         overlay.update("提交下载", selected=len(clips), active=before[0], failed=before[2])
         batch = ledger.start(clips, before)
@@ -912,9 +933,12 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
                 logging.warning("Next selection stopped; reconciling current batch first: %s", error)
                 if isinstance(error, SelectionMismatch):
                     client.individual_only = True
-                    logging.warning("Discarding unsubmitted selection and reopening after reconciliation")
                     stage_error = None
-                    resume_after = ()
+                    resume_after = recover_cursor(client, clips)
+                    if rolling and resume_after:
+                        # Resume from verified anchors without draining unrelated pending batches.
+                        remaining = left
+                        continue
         if rolling:
             remaining = left
             if staged and staged[0]:
@@ -982,7 +1006,7 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
             raise stage_error
 
 
-VERSION = "2.3.0-beta.2"
+VERSION = "2.3.0-beta.3"
 RUNTIME_FILES = ("overlay.py", "report.py", "visual_mode.py", "main.py", "client.py", "download.py", "exports.py", "progress.py", "vision.py", "verify.py")
 
 

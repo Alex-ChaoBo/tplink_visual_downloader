@@ -40,6 +40,57 @@ class VisualTests(unittest.TestCase):
             client.selected()
         client.recheck_selected.assert_called_once_with(None)
 
+    def test_learned_badge_moves_without_worker(self):
+        import numpy as np
+        from visual_mode import VisualClient, Templates
+        client = VisualClient.__new__(VisualClient)
+        client.valid = lambda: True
+        client.hybrid, client.dpi = True, 96
+        client.layout = {"badge": (0,0,40,24)}
+        client.samples, client.cooldown = {}, {}
+        client.worker = Mock()
+        client.patterns = Templates(":memory:")
+        self.addCleanup(client.patterns.db.close)
+        image = np.zeros((24,40,3),np.uint8)
+        image[3:21,4:26,2] = 255
+        image[7:16,10:12] = 255
+        key = Templates.key("badge",96,image)
+        for _ in range(2):
+            client.patterns.learn(key,19)
+        with patch("visual_mode.capture",return_value=np.roll(image,5,axis=1)):
+            self.assertEqual(client.badge(),19)
+        client.worker.read.assert_not_called()
+
+    @patch("visual_mode.time.sleep")
+    def test_visual_checks_do_not_wait_for_label(self, _):
+        from visual_mode import VisualClient
+        client = VisualClient.__new__(VisualClient)
+        client._observed = True
+        client.valid = lambda: True
+        client.checkbox_is_blue = Mock(return_value=False)
+        client.click_selection = Mock()
+        client.confirm_targets = Mock(return_value=True)
+        client.wait_selected = Mock()
+        rect, card = Mock(left=0,top=0), Mock(x=1,y=2)
+        client.select(rect,card,1)
+        client.select_cards(rect,[card,card],3)
+        client.wait_selected.assert_not_called()
+        self.assertEqual(client.confirm_targets.call_count,2)
+
+    def test_cursor_recovery_clears_only_unsubmitted(self):
+        from main import recover_cursor
+        class Client:
+            def recheck_selected(self, expected):
+                return 1
+        client = Client()
+        client.clear_selection = Mock()
+        client.selected = Mock(return_value=0)
+        anchors = [Mock(start="17:22:58")]
+        self.assertEqual(recover_cursor(client,anchors),anchors)
+        client.clear_selection.assert_called_once_with(1,backward=True)
+        client.selected.return_value = 1
+        self.assertFalse(recover_cursor(client,anchors))
+
     def test_conflict_disables_pattern(self):
         from visual_mode import Templates
         data = Templates(":memory:")

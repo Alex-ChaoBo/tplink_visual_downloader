@@ -42,8 +42,12 @@ class Templates:
             return None
         if kind == 'badge':
             b, g, r = cv2.split(image.astype(np.int16))
-            if np.count_nonzero((r-b > 65) & (r-g > 65)) < 12:
+            ys, xs = np.nonzero((r-b > 65) & (r-g > 65))
+            if len(xs) < 12:
                 return None
+            # Ignore surrounding toolbar pixels and the badge's shifting position.
+            if xs.min() > 0 and ys.min() > 0 and xs.max()+1 < image.shape[1] and ys.max()+1 < image.shape[0]:
+                image = image[ys.min():ys.max()+1, xs.min():xs.max()+1]
         return hashlib.sha256(str((kind, dpi, image.shape)).encode() + image.tobytes()).hexdigest()
 
     def lookup(self, key):
@@ -159,6 +163,7 @@ def capture(region):
 
 class VisualClient(Client):
     dialog_delay = 1.5
+    visual_checks = True
 
     def __init__(self, executable, debug):
         super().__init__(executable, debug)
@@ -261,8 +266,14 @@ class VisualClient(Client):
         start = time.monotonic()
         region = self.layout[kind]
         # Calibrate initial appearances; subsequent fast reads need no screenshot.
-        sampling = self.samples.get(kind, 0) < 3
+        sampling = kind == "badge" or self.samples.get(kind, 0) < 3
         key = self.patterns.key(kind, self.dpi, capture(region)) if sampling else None
+        if kind == "badge" and key:
+            cached = self.patterns.lookup(key)
+            if cached is not None and 1 < cached <= 50 and self.valid():
+                logging.info("Recognized badge from learned pixels: active=%d", cached)
+                return cached
+
         def fallback():
             self.cooldown[kind] = time.monotonic()+60
             result = self.patterns.lookup(self.patterns.key(kind, self.dpi, capture(region)))
@@ -325,6 +336,21 @@ class VisualClient(Client):
             if position is not None:
                 return rect, image, position
         return super().frame()
+
+    def select(self, rect, card, expected):
+        if not getattr(self, "_observed", None) or not self.valid():
+            return super().select(rect, card, expected)
+        x, y = rect.left + card.x, rect.top + card.y
+        if self.checkbox_is_blue(x, y):
+            raise SelectionMismatch("Checkbox changed before click.")
+        self.click_selection(x, y)
+        for delay in (.12, .25, .4):
+            time.sleep(delay)
+            if self.confirm_targets(rect, [card]):
+                return
+        self.wait_selected(expected)
+        if not self.checkbox_is_blue(x, y):
+            raise SelectionMismatch("The checkbox appearance was not confirmed.")
 
     def select_group(self, rect, cards, expected, hour):
         return False
