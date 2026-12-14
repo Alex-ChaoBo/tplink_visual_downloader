@@ -1006,7 +1006,7 @@ def run_camera(args, config, ledger, client, root, day, camera, remaining):
             raise stage_error
 
 
-VERSION = "2.3.0-beta.3"
+VERSION = "2.3.0-beta.4"
 RUNTIME_FILES = ("overlay.py", "report.py", "visual_mode.py", "main.py", "client.py", "download.py", "exports.py", "progress.py", "vision.py", "verify.py")
 
 

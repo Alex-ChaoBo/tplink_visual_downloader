@@ -17,7 +17,7 @@ class DownloadTests(unittest.TestCase):
         devices, row, play = Mock(), Mock(), Mock()
         devices.children.return_value = [row]
         row.window_text.return_value = "cam"
-        play.get_toggle_state.side_effect = [0, 1, 1, 1, 0, 0]
+        play.get_toggle_state.side_effect = [0, 1, 1]
         def lookup(name, optional):
             if name == "btnPlay":
                 return play
@@ -31,6 +31,7 @@ class DownloadTests(unittest.TestCase):
             client.open_camera("cam")
         row.click_input.assert_called_once()
         play.click_input.assert_called_once()
+        self.assertEqual(play.get_toggle_state.call_count, 3)
 
     @unittest.skipUnless(__import__("sys").platform == "win32", "Windows client")
     def test_manual_pause_during_check_does_not_restart(self):

@@ -114,8 +114,7 @@ class Client:
             raise RuntimeError(f"Date was not accepted: {actual}")
         logging.info("Date confirmed: %s; selecting camera %s", day, camera)
         self.open_camera(camera)
-        logging.info("Camera confirmed; checking playback before cloud tab lookup")
-        self.pause_playback()
+        logging.info("Camera confirmed; locating cloud tab")
         cloud = self.wait_control("btnCloudRecord", 10)
         if not cloud.is_selected():
             cloud.click_input()
@@ -123,16 +122,13 @@ class Client:
         switched = time.monotonic()
         deadline = switched + 25
         empty_since = None
+        time.sleep(2)
+        self.pause_playback()
         while time.monotonic() < deadline:
-            self.pause_playback()
-            if time.monotonic() - switched < 2:
-                time.sleep(0.25)
-                continue
             logging.info("Locating Edit and cloud grid (%.1fs since tab ready)", time.monotonic()-switched)
             edit = self.control("btnBatchEdit", optional=True)
             tree = self.control("cloudStorageTreeView", optional=True)
             if edit and edit.is_enabled() and tree:
-                self.pause_playback()
                 logging.info("Clicking Edit")
                 edit.click_input()
                 break
@@ -147,7 +143,6 @@ class Client:
         else:
             raise RuntimeError("The cloud recording list did not become ready.")
         logging.info("Edit clicked. Waiting for the cloud recording grid")
-        self.pause_playback()
         tree = self.wait_control("cloudStorageTreeView", 25)
         logging.info("Recording grid ready: %s, DPI=%d", tree.rectangle(), self.dpi)
         if tree.rectangle().height() < 295 * self.dpi / 96:
@@ -168,6 +163,8 @@ class Client:
 
     def pause_playback(self):
         overlay.update("检查回放状态")
+        started = time.monotonic()
+        logging.info("Reading playback button state")
         play = getattr(self, "_play_button", None)
         for attempt in range(2):
             try:
@@ -185,21 +182,14 @@ class Client:
                 self._play_button = play = None
                 if attempt:
                     raise
+        logging.info("Playback button state=%s elapsed=%.2fs", state, time.monotonic()-started)
         if state != 1:
             return
-        logging.info("Active playback detected; pausing")
+        logging.info("Active playback detected; confirming button before one pause click")
         if play.get_toggle_state() != 1:
             return
         play.click_input()
-        for _ in range(15):
-            try:
-                if play.get_toggle_state() == 0:
-                    logging.info("Paused active playback")
-                    return
-            except (COMError, RuntimeError, OSError):
-                self._play_button = play = self.control("btnPlay")
-            time.sleep(0.1)
-        raise RuntimeError("Could not confirm that playback paused.")
+        logging.info("Pause clicked; proceeding without polling playback")
 
     def open_camera(self, camera):
         overlay.update("切换摄像头")
@@ -207,8 +197,6 @@ class Client:
         next_click = 0
         attempts = 0
         while time.monotonic() < deadline:
-            if attempts:
-                self.pause_playback()
             devices = self.control("deviceListWidget", optional=True)
             rows = [] if devices is None else [
                 row for row in devices.children() if row.window_text() == camera
